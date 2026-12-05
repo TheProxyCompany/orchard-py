@@ -8,6 +8,8 @@ dependencies = [
     "pillow",
     "huggingface-hub",
     "fastapi[standard]",
+    # fastapi 0.165.1 calls opentelemetry._logs.get_logger positionally, which 1.46.0 made keyword-only.
+    "opentelemetry-api<1.46",
     "jinja2",
     "sse_starlette",
     "filelock",
