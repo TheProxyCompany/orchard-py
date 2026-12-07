@@ -43,7 +43,7 @@ def _coerce_embedding_bytes(value: Any) -> bytes:
     raise InferenceError("Embedding response contained an unsupported byte payload.")
 
 
-def _embedding_prompt(text: str, rng_seed: int) -> dict[str, Any]:
+def _embedding_prompt(text: str, rng_seed: int, dimensions: int | None = None) -> dict[str, Any]:
     prompt_bytes = text.encode("utf-8")
     layout_segments = [
         {
@@ -53,6 +53,7 @@ def _embedding_prompt(text: str, rng_seed: int) -> dict[str, Any]:
     ]
 
     return {
+        "truncate_dim": dimensions or 0,
         "prompt_bytes": prompt_bytes,
         "image_buffers": [],
         "layout": layout_segments,
@@ -116,7 +117,7 @@ async def create_embeddings(
         model_path=model_info.model_path,
         request_type="embedding",
         response_channel_id=response_channel_id,
-        prompts=[_embedding_prompt(text, rng_seed) for text in texts],
+        prompts=[_embedding_prompt(text, rng_seed, request.dimensions) for text in texts],
     )
 
     # 3. Create and register the asyncio Queue for this request

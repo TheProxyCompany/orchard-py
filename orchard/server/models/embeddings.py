@@ -1,9 +1,12 @@
+from typing import Literal
+
 from pydantic import BaseModel
 
 
 class EmbeddingRequest(BaseModel):
     input: str | list[str] | list[int] | list[list[int]]
     model: str
+    dimensions: Literal[128, 256, 512, 768] | None = None
     encoding_format: str = "float"
 
 
