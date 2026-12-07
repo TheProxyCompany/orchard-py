@@ -222,7 +222,11 @@ async def gather_embedding_response(
 
                 status_value = str(delta.get("status", "")).lower()
                 finish_value = str(delta.get("finish_reason", "")).lower()
-                if delta.get("error") or status_value == "error" or finish_value == "error":
+                if (
+                    delta.get("error")
+                    or status_value == "error"
+                    or finish_value == "error"
+                ):
                     detail = str(
                         delta.get("error_message")
                         or delta.get("content")
