@@ -169,7 +169,9 @@ async def create_embeddings(
 
         logger.info("Embedding request %d completed successfully.", current_request_id)
         return final_response
-    except (InferenceError, EngineDisconnectedError) as exc:
+    except HTTPException:
+        raise
+    except (InferenceError, EngineDisconnectedError, TimeoutError) as exc:
         logger.error(
             "Inference error processing embedding request %d: %s",
             current_request_id,
@@ -218,20 +220,19 @@ async def gather_embedding_response(
             try:
                 logger.debug("Embedding response received for request %d", request_id)
 
-                if delta.get("error"):
-                    raise InferenceError(str(delta["error"]))
-
                 status_value = str(delta.get("status", "")).lower()
                 finish_value = str(delta.get("finish_reason", "")).lower()
-                if status_value == "error" or finish_value == "error":
-                    raise InferenceError(
-                        str(
-                            delta.get("content")
-                            or delta.get("message")
-                            or delta.get("error")
-                            or "Embedding generation failed."
-                        )
+                if delta.get("error") or status_value == "error" or finish_value == "error":
+                    detail = str(
+                        delta.get("error_message")
+                        or delta.get("content")
+                        or delta.get("message")
+                        or delta.get("error")
+                        or "Embedding generation failed."
                     )
+                    if delta.get("error_code") == "invalid_request":
+                        raise HTTPException(status_code=400, detail=detail)
+                    raise InferenceError(detail)
 
                 index = delta.get("prompt_index")
                 if not isinstance(index, int) or not 0 <= index < prompt_count:
