@@ -392,6 +392,7 @@ def _build_request_payload(
                 "num_candidates": num_candidates,
                 "best_of": best_of,
                 "final_candidates": final_candidates,
+                "truncate_dim": prompt.get("truncate_dim", 0),
                 "max_generated_tokens": max_generated_tokens,
                 "text_offset": text_offset,
                 "text_size": text_size,

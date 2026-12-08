@@ -60,7 +60,12 @@ def determine_pantheon_profile(config: dict) -> str:
     if model_type in ("qwen3_5", "qwen3_5_text", "qwen3_5_moe"):
         return "qwen3_5"
 
-    if model_type in ("gemma4", "gemma4_text"):
+    if model_type in (
+        "gemma4",
+        "gemma4_text",
+        "embedding_gemma2",
+        "embedding_gemma2_text",
+    ):
         return "gemma4"
 
     if model_type in ("gemma4u", "gemma4_unified", "gemma4_unified_text"):

@@ -43,7 +43,9 @@ def _coerce_embedding_bytes(value: Any) -> bytes:
     raise InferenceError("Embedding response contained an unsupported byte payload.")
 
 
-def _embedding_prompt(text: str, rng_seed: int) -> dict[str, Any]:
+def _embedding_prompt(
+    text: str, rng_seed: int, dimensions: int | None = None
+) -> dict[str, Any]:
     prompt_bytes = text.encode("utf-8")
     layout_segments = [
         {
@@ -53,6 +55,7 @@ def _embedding_prompt(text: str, rng_seed: int) -> dict[str, Any]:
     ]
 
     return {
+        "truncate_dim": dimensions or 0,
         "prompt_bytes": prompt_bytes,
         "image_buffers": [],
         "layout": layout_segments,
@@ -94,10 +97,16 @@ async def create_embeddings(
 
     if isinstance(request.input, str):
         texts = [request.input]
-    elif isinstance(request.input, list) and request.input and all(isinstance(text, str) for text in request.input):
+    elif (
+        isinstance(request.input, list)
+        and request.input
+        and all(isinstance(text, str) for text in request.input)
+    ):
         texts = request.input
     else:
-        raise HTTPException(status_code=400, detail="Expected a string or a nonempty list of strings.")
+        raise HTTPException(
+            status_code=400, detail="Expected a string or a nonempty list of strings."
+        )
 
     # 1. Generate request ID
     current_request_id = await ipc_state.get_next_request_id()
@@ -116,7 +125,9 @@ async def create_embeddings(
         model_path=model_info.model_path,
         request_type="embedding",
         response_channel_id=response_channel_id,
-        prompts=[_embedding_prompt(text, rng_seed) for text in texts],
+        prompts=[
+            _embedding_prompt(text, rng_seed, request.dimensions) for text in texts
+        ],
     )
 
     # 3. Create and register the asyncio Queue for this request
@@ -158,7 +169,9 @@ async def create_embeddings(
 
         logger.info("Embedding request %d completed successfully.", current_request_id)
         return final_response
-    except (InferenceError, EngineDisconnectedError) as exc:
+    except HTTPException:
+        raise
+    except (InferenceError, EngineDisconnectedError, TimeoutError) as exc:
         logger.error(
             "Inference error processing embedding request %d: %s",
             current_request_id,
@@ -166,7 +179,7 @@ async def create_embeddings(
         )
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     except Exception as e:
-        logger.error("Error processing embedding request: %s", e, exc_info=True)
+        logger.exception("Embedding request failed")
         raise HTTPException(
             status_code=500,
             detail="An unexpected error occurred during embedding generation.",
@@ -207,24 +220,29 @@ async def gather_embedding_response(
             try:
                 logger.debug("Embedding response received for request %d", request_id)
 
-                if delta.get("error"):
-                    raise InferenceError(str(delta["error"]))
-
                 status_value = str(delta.get("status", "")).lower()
                 finish_value = str(delta.get("finish_reason", "")).lower()
-                if status_value == "error" or finish_value == "error":
-                    raise InferenceError(
-                        str(
-                            delta.get("content")
-                            or delta.get("message")
-                            or delta.get("error")
-                            or "Embedding generation failed."
-                        )
+                if (
+                    delta.get("error")
+                    or status_value == "error"
+                    or finish_value == "error"
+                ):
+                    detail = str(
+                        delta.get("error_message")
+                        or delta.get("content")
+                        or delta.get("message")
+                        or delta.get("error")
+                        or "Embedding generation failed."
                     )
+                    if delta.get("error_code") == "invalid_request":
+                        raise HTTPException(status_code=400, detail=detail)
+                    raise InferenceError(detail)
 
                 index = delta.get("prompt_index")
                 if not isinstance(index, int) or not 0 <= index < prompt_count:
-                    raise InferenceError(f"Invalid embedding prompt index {index!r} for {prompt_count} inputs.")
+                    raise InferenceError(
+                        f"Invalid embedding prompt index {index!r} for {prompt_count} inputs."
+                    )
                 if index in finished:
                     continue
                 if delta.get("prompt_token_count", 0) > 0:
@@ -233,12 +251,16 @@ async def gather_embedding_response(
                 if delta.get("embedding_bytes"):
                     raw = _coerce_embedding_bytes(delta["embedding_bytes"])
                     if len(raw) % 4:
-                        raise InferenceError("Embedding payload contains an incomplete float32 value.")
+                        raise InferenceError(
+                            "Embedding payload contains an incomplete float32 value."
+                        )
                     vectors[index] = list(struct.unpack(f"{len(raw) // 4}f", raw))
 
                 if delta.get("is_final_delta", False):
                     if vectors[index] is None:
-                        raise InferenceError(f"Missing embedding vector for prompt index {index}.")
+                        raise InferenceError(
+                            f"Missing embedding vector for prompt index {index}."
+                        )
                     finished.add(index)
             finally:
                 queue.task_done()
