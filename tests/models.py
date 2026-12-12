@@ -16,9 +16,18 @@ class Model:
     thinking: bool | str  # native thinking; "required" means it cannot be disabled
     vision: bool  # native vision
     tools: bool  # native tool calling
+    resident: bool = True
 
 
 _ALL_MODELS = [
+    Model(
+        "ergo",
+        os.getenv("ORCHARD_ERGO_MODEL_ID", "Amazon-FMR/Ergo"),
+        thinking=True,
+        vision=False,
+        tools=True,
+        resident=False,
+    ),
     Model(
         "llama3",
         "meta-llama/Llama-3.1-8B-Instruct",
@@ -93,7 +102,7 @@ _AUDIO_PIPELINE_MODELS = [
 def _select_models() -> list[Model]:
     raw = os.getenv("ORCHARD_TEST_MODELS", "").strip()
     if not raw:
-        return list(_ALL_MODELS)
+        return [model for model in _ALL_MODELS if model.resident]
     requested = [token.strip() for token in raw.split(",") if token.strip()]
     selected = [
         model
