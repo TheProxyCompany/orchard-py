@@ -9,7 +9,6 @@ jobs:
     timeout-minutes: 60
     env:
       PATH: /Users/theproxycompany/.cargo/bin:/opt/homebrew/opt/rustup/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
-      PIE_REVISION: f1fda1014e5dd4aca31b1e8d161f2389d23fa1c7
 
     steps:
       - name: Get the App's token
@@ -38,6 +37,13 @@ jobs:
           uv venv .venv
           source .venv/bin/activate
           uv pip install build twine tomli tomli-w
+
+      - name: Read PIE revision
+        run: |
+          set -euo pipefail
+          pie_revision="$(sed -nE 's/^[[:space:]]*PIE_REVISION:[[:space:]]*([0-9a-f]{40})[[:space:]]*$/\1/p' .github/workflows/ci.yml | uniq)"
+          test "${#pie_revision}" -eq 40
+          echo "PIE_REVISION=$pie_revision" >> "$GITHUB_ENV"
 
       - name: Checkout PIE
         uses: actions/checkout@v6
