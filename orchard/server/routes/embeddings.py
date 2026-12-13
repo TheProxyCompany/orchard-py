@@ -5,10 +5,10 @@ import random
 import struct
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 
-from orchard.app.ipc_dispatch import EngineDisconnectedError, QueueRegistration
+from orchard.app.ipc_dispatch import EngineDisconnectedError
 from orchard.ipc.serialization import _build_request_payload
 from orchard.ipc.utils import (
     ResponseDeltaDict,
@@ -22,7 +22,11 @@ from orchard.server.models.embeddings import (
     EmbeddingResponse,
     EmbeddingUsage,
 )
-from orchard.server.routes._common import _ModelNotReadyError, resolve_model
+from orchard.server.routes._common import (
+    _ModelNotReadyError,
+    resolve_model,
+    run_non_streaming_request,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -87,6 +91,7 @@ def _embedding_prompt(
 @embeddings_router.post("/embeddings", response_model=EmbeddingResponse)
 async def create_embeddings(
     request: EmbeddingRequest,
+    http_request: Request,
     ipc_state: IPCStateDep,
     model_registry: ModelRegistryDep,
 ) -> EmbeddingResponse | JSONResponse:
@@ -96,19 +101,21 @@ async def create_embeddings(
     logger.info("Embeddings request for model: %s", request.model)
 
     if isinstance(request.input, str):
-        texts = [request.input]
-    elif (
-        isinstance(request.input, list)
-        and request.input
-        and all(isinstance(text, str) for text in request.input)
-    ):
-        texts = request.input
+        texts: list[str] = [request.input]
+    elif isinstance(request.input, list) and request.input:
+        texts = []
+        for item in request.input:
+            if not isinstance(item, str):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Expected a string or a nonempty list of strings.",
+                )
+            texts.append(item)
     else:
         raise HTTPException(
             status_code=400, detail="Expected a string or a nonempty list of strings."
         )
 
-    # 1. Generate request ID
     current_request_id = await ipc_state.get_next_request_id()
     logger.debug("Generated request ID: %d", current_request_id)
 
@@ -130,25 +137,15 @@ async def create_embeddings(
         ],
     )
 
-    # 3. Create and register the asyncio Queue for this request
-    response_queue = asyncio.Queue[ResponseDeltaDict]()
-    loop = asyncio.get_running_loop()
-    ipc_state.active_request_queues[current_request_id] = QueueRegistration(
-        loop=loop, queue=response_queue
-    )
-    logger.debug("Registered queue for request ID: %d", current_request_id)
-
-    # 4. Submit request to C++ engine
     try:
-        logger.debug(
-            "Submitting embedding request %d to C++ engine", current_request_id
-        )
-        await ipc_state.send_request(request_bytes)
-        logger.info("Submitted embedding request %d successfully", current_request_id)
-
-        # 5. Gather response (embeddings are always non-streaming)
-        response_data = await gather_embedding_response(
-            current_request_id, response_queue, ipc_state, len(texts)
+        response_data = await run_non_streaming_request(
+            http_request,
+            ipc_state,
+            current_request_id,
+            request_bytes,
+            lambda response_queue: gather_embedding_response(
+                current_request_id, response_queue, ipc_state, len(texts)
+            ),
         )
 
         usage = EmbeddingUsage(
@@ -184,13 +181,6 @@ async def create_embeddings(
             status_code=500,
             detail="An unexpected error occurred during embedding generation.",
         ) from e
-    finally:
-        # Clean up the request queue
-        if current_request_id in ipc_state.active_request_queues:
-            _ = ipc_state.active_request_queues.pop(current_request_id, None)
-            logger.debug(
-                "Cleaned up queue for embedding request ID %d.", current_request_id
-            )
 
 
 async def gather_embedding_response(

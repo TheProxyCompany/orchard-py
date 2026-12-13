@@ -1,17 +1,12 @@
-import asyncio
 import logging
 import random
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, HTTPException, Request, status
 from fastapi.responses import JSONResponse
 
-from orchard.app.ipc_dispatch import QueueRegistration
+from orchard.app.ipc_dispatch import EngineDisconnectedError
 from orchard.ipc.serialization import _build_request_payload
-from orchard.ipc.utils import (
-    ResponseDeltaDict,
-    release_delta_resources,
-)
 from orchard.server.dependencies import IPCStateDep, ModelRegistryDep
 from orchard.server.exceptions import InferenceError
 from orchard.server.models.chat.logprobs import ChatCompletionLogProbs
@@ -22,10 +17,12 @@ from orchard.server.models.completions import (
     CompletionResponse,
     CompletionUsage,
 )
-from orchard.server.routes._common import _ModelNotReadyError, resolve_model
-from orchard.server.routes.chat import (
-    gather_non_streaming_batch_response,
+from orchard.server.routes._common import (
+    _ModelNotReadyError,
+    resolve_model,
+    run_non_streaming_request,
 )
+from orchard.server.routes.chat import gather_non_streaming_batch_response
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +37,7 @@ completions_router = APIRouter()
 )
 async def handle_completion_request(
     request: CompletionRequest,
+    http_request: Request,
     ipc_state: IPCStateDep,
     model_registry: ModelRegistryDep,
 ) -> CompletionResponse | JSONResponse:
@@ -69,12 +67,6 @@ async def handle_completion_request(
 
     current_request_id = await ipc_state.get_next_request_id()
     response_channel_id = ipc_state.response_channel_id or current_request_id
-    response_queue: asyncio.Queue[ResponseDeltaDict] = asyncio.Queue()
-    loop = asyncio.get_running_loop()
-    ipc_state.active_request_queues[current_request_id] = QueueRegistration(
-        loop=loop,
-        queue=response_queue,
-    )
 
     fanout_counts: list[int] = []
     final_candidate_counts: list[int] = []
@@ -88,7 +80,7 @@ async def handle_completion_request(
                     [{"role": "user", "content": prompt_text}]
                 )
             except Exception as exc:  # pragma: no cover - template errors
-                logger.exception("Failed to apply chat template: %s", exc)
+                logger.exception("Failed to apply chat template")
                 raise HTTPException(
                     status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                     detail="Failed to render prompt template.",
@@ -123,9 +115,7 @@ async def handle_completion_request(
         repetition_penalty = float(generation_defaults.get("repetition_penalty", 1.0))
         num_candidates = request.best_of if request.best_of is not None else request.n
         num_candidates = max(1, num_candidates)
-        final_candidates = max(1, request.n)
-        if final_candidates > num_candidates:
-            final_candidates = num_candidates
+        final_candidates = min(max(1, request.n), num_candidates)
 
         prompt_payloads.append(
             {
@@ -179,27 +169,29 @@ async def handle_completion_request(
             prompts=prompt_payloads,
         )
 
-        await ipc_state.send_request(request_bytes)
-        logger.info(
-            "Submitted completions request %d with %d prompts.",
+        response_data = await run_non_streaming_request(
+            http_request,
+            ipc_state,
             current_request_id,
-            len(prompt_payloads),
-        )
-
-        response_data = await gather_non_streaming_batch_response(
-            current_request_id,
-            response_queue,
-            fanout_counts,
-            final_candidate_counts,
-            released_text=model_info.releases_held_text,
+            request_bytes,
+            lambda response_queue: gather_non_streaming_batch_response(
+                current_request_id,
+                response_queue,
+                ipc_state,
+                fanout_counts,
+                final_candidate_counts,
+                released_text=model_info.releases_held_text,
+            ),
         )
 
         completion_choices = _convert_chat_choices(response_data["choices"])
+        output_tokens = (
+            response_data["completion_tokens"] + response_data["reasoning_tokens"]
+        )
         usage = CompletionUsage(
             input_tokens=response_data["prompt_tokens"],
-            output_tokens=response_data["completion_tokens"],
-            total_tokens=response_data["prompt_tokens"]
-            + response_data["completion_tokens"],
+            output_tokens=output_tokens,
+            total_tokens=response_data["prompt_tokens"] + output_tokens,
         )
         response = CompletionResponse(
             model=request.model,
@@ -210,7 +202,7 @@ async def handle_completion_request(
         return response
     except HTTPException:
         raise
-    except InferenceError as exc:
+    except (InferenceError, EngineDisconnectedError) as exc:
         logger.error(
             "Inference error processing completion request %d: %s",
             current_request_id,
@@ -222,25 +214,13 @@ async def handle_completion_request(
         ) from exc
     except Exception as exc:  # pragma: no cover - defensive
         logger.exception(
-            "Unexpected error while processing completion request %d: %s",
+            "Unexpected error while processing completion request %d",
             current_request_id,
-            exc,
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="An unexpected error occurred during completion.",
         ) from exc
-    finally:
-        binding = ipc_state.active_request_queues.pop(current_request_id, None)
-        if binding is not None:
-            queue = binding.queue
-            try:
-                while True:
-                    leftover = queue.get_nowait()
-                    release_delta_resources(leftover)
-                    queue.task_done()
-            except asyncio.QueueEmpty:
-                pass
 
 
 def _normalize_prompt_inputs(prompt: str | list[str]) -> list[str]:

@@ -6,9 +6,10 @@ on:
 jobs:
   publish:
     runs-on: [self-hosted, pie-ci]
-    timeout-minutes: 15
+    timeout-minutes: 60
     env:
-      PATH: /opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+      PATH: /Users/theproxycompany/.cargo/bin:/opt/homebrew/opt/rustup/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+      PIE_REVISION: f1fda1014e5dd4aca31b1e8d161f2389d23fa1c7
 
     steps:
       - name: Get the App's token
@@ -38,18 +39,31 @@ jobs:
           source .venv/bin/activate
           uv pip install build twine tomli tomli-w
 
-      - name: Clone and build PIE
+      - name: Checkout PIE
+        uses: actions/checkout@v6
+        with:
+          repository: TheProxyCompany/proxy-inference-engine
+          path: .ci/proxy-inference-engine
+          ref: ${{ env.PIE_REVISION }}
+          token: ${{ steps.app.outputs.token }}
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Build PIE
+        working-directory: .ci/proxy-inference-engine
         run: |
-          rm -rf ../proxy-inference-engine
-          git clone --depth 1 --recurse-submodules "https://x-access-token:${{ steps.app.outputs.token }}@github.com/TheProxyCompany/proxy-inference-engine.git" ../proxy-inference-engine
-          cd ../proxy-inference-engine
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$PIE_REVISION"
           ./scripts/build.sh -t Release
 
       - name: Run full Orchard PY suite
         run: |
           source .venv/bin/activate
           uv pip install -e ".[dev]"
-          PIE_LOCAL_BUILD="$PWD/../proxy-inference-engine/release" python -m pytest tests/functional tests/golden -v --tb=short -x
+          env -u ORCHARD_CACHE_ROOT -u ORCHARD_IPC_ROOT \
+            -u PROXY_GPU_LEASE -u PROXY_GPU_LEASE_HELD \
+            PIE_LOCAL_BUILD="$PWD/.ci/proxy-inference-engine/release" \
+            python -m pytest tests/functional tests/golden -v --tb=short -x
 
       - name: Bump version
         id: version
