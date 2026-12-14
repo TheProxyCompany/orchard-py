@@ -1,13 +1,17 @@
 import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import HTTPException, status
+from fastapi import HTTPException, Request, status
 from fastapi.responses import JSONResponse
 
-from orchard.app.ipc_dispatch import EngineDisconnectedError, QueueRegistration
+from orchard.app.ipc_dispatch import (
+    EngineDisconnectedError,
+    IPCState,
+    QueueRegistration,
+)
 from orchard.app.model_registry import (
     ModelInfo,
     ModelLoadState,
@@ -90,7 +94,7 @@ class _ModelNotReadyError(Exception):
 
 @asynccontextmanager
 async def managed_stream_session(
-    ipc_state: Any,
+    ipc_state: IPCState,
     request_id: int,
     queue: asyncio.Queue[ResponseDeltaDict],
     *,
@@ -109,76 +113,77 @@ async def managed_stream_session(
     try:
         yield queue
     finally:
-        if cancel_on_exit and not (completed and completed()):
+        try:
+            if cancel_on_exit and not (completed and completed()):
+                try:
+                    await ipc_state.cancel_request(request_id)
+                except Exception:
+                    logger.debug(
+                        "Failed to cancel interrupted PIE request %d.",
+                        request_id,
+                        exc_info=True,
+                    )
+        finally:
+            ipc_state.active_request_queues.pop(request_id, None)
             try:
-                await ipc_state.cancel_request(request_id)
-            except Exception:
-                logger.debug(
-                    "Failed to cancel interrupted PIE request %d.",
-                    request_id,
-                    exc_info=True,
-                )
-        ipc_state.active_request_queues.pop(request_id, None)
+                while True:
+                    leftover = queue.get_nowait()
+                    release_delta_resources(leftover)
+                    queue.task_done()
+            except asyncio.QueueEmpty:
+                pass
+
+
+async def run_non_streaming_request[T](
+    request: Request,
+    ipc_state: IPCState,
+    request_id: int,
+    request_bytes: bytes,
+    gather: Callable[[asyncio.Queue[ResponseDeltaDict]], Coroutine[Any, Any, T]],
+) -> T:
+    """Submit a non-streaming request and gather its reply, cancelling on HTTP disconnect."""
+    queue = asyncio.Queue[ResponseDeltaDict]()
+    completed = False
+
+    async def _run() -> T:
+        await ipc_state.send_request(request_bytes)
+        return await gather(queue)
+
+    async def _watch_disconnect() -> bool:
         try:
-            while True:
-                leftover = queue.get_nowait()
-                release_delta_resources(leftover)
-                queue.task_done()
-        except asyncio.QueueEmpty:
-            pass
+            while (await request.receive())["type"] != "http.disconnect":
+                continue
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.debug(
+                "Disconnect watcher stopped early for request %d.",
+                request_id,
+                exc_info=True,
+            )
+            return False
+        return True
 
-
-def extract_usage(delta: ResponseDeltaDict, counts: dict[str, int]) -> None:
-    """Extract token usage from a response delta into counts dict.
-
-    Handles both top-level delta keys and nested usage dicts.
-    """
-
-    def _coerce_int(value: Any) -> int | None:
-        if value is None:
-            return None
+    async with managed_stream_session(
+        ipc_state, request_id, queue, cancel_on_exit=True, completed=lambda: completed
+    ):
+        work = asyncio.create_task(_run())
+        watcher = asyncio.create_task(_watch_disconnect())
         try:
-            return int(value)
-        except (TypeError, ValueError):
-            return None
-
-    reasoning_tokens = _coerce_int(delta.get("reasoning_tokens"))
-    usage_payload = delta.get("usage")
-    usage_dict = usage_payload if isinstance(usage_payload, dict) else {}
-    if reasoning_tokens is None:
-        reasoning_tokens = _coerce_int(usage_dict.get("reasoning_tokens"))
-    if reasoning_tokens is not None:
-        counts["reasoning_tokens"] = reasoning_tokens
-
-    generation_len = _coerce_int(delta.get("generation_len"))
-    if generation_len is None:
-        generation_len = _coerce_int(usage_dict.get("generation_len"))
-    if generation_len is not None:
-        counts["completion_tokens"] = max(
-            generation_len - counts.get("reasoning_tokens", 0), 0
-        )
-
-    key_map = (
-        ("prompt_token_count", "prompt_tokens"),
-        ("prompt_tokens", "prompt_tokens"),
-        ("input_tokens", "prompt_tokens"),
-        ("completion_token_count", "completion_tokens"),
-        ("completion_tokens", "completion_tokens"),
-        ("output_tokens", "completion_tokens"),
-        ("total_token_count", "total_tokens"),
-        ("total_tokens", "total_tokens"),
-        ("cached_token_count", "cached_tokens"),
-    )
-
-    for source_key, target_key in key_map:
-        if source_key in delta:
-            value = _coerce_int(delta.get(source_key))
-            if value is not None:
-                counts[target_key] = value
-
-    if isinstance(usage_payload, dict):
-        for source_key, target_key in key_map:
-            if source_key in usage_payload:
-                value = _coerce_int(usage_payload.get(source_key))
-                if value is not None:
-                    counts[target_key] = value
+            done, _ = await asyncio.wait(
+                (work, watcher), return_when=asyncio.FIRST_COMPLETED
+            )
+            if work in done:
+                result = work.result()
+                completed = True
+                return result
+            if watcher.result():
+                raise HTTPException(status_code=499, detail="Client disconnected.")
+            result = await work
+            completed = True
+            return result
+        finally:
+            for task in (work, watcher):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(work, watcher, return_exceptions=True)
