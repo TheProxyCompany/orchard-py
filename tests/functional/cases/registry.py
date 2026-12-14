@@ -20,6 +20,7 @@ from . import (
     batching,
     best_of,
     capabilities,
+    completions,
     determinism,
     embeddings,
     logprobs,
@@ -44,6 +45,7 @@ _MODULES = [
     best_of,
     capabilities,
     client_cases,
+    completions,
     determinism,
     embeddings,
     logprobs,
@@ -137,11 +139,7 @@ class FunctionalCase:
         for name in inspect.signature(self.function).parameters:
             if name in self.parameters:
                 kwargs[name] = self.parameters[name]
-            elif name in {"any_model_id", "model_id", "text_model_id"}:
-                kwargs[name] = model.checkpoint
-            elif name == "vision_model_id":
-                kwargs[name] = model.checkpoint
-            elif name == "moondream_model_id":
+            elif name in _MODEL_ARGUMENTS:
                 kwargs[name] = model.checkpoint
             else:
                 kwargs[name] = fixtures[name]
@@ -194,7 +192,7 @@ async def run_cases(
         exc: BaseException | None = None
         try:
             await case.run(fixtures, model, worker_limit)
-        except (pytest.skip.Exception, pytest.fail.Exception, Exception) as caught:
+        except (pytest.skip.Exception, pytest.fail.Exception, Exception) as caught:  # noqa: BLE001
             exc = caught
         secs = time.perf_counter() - start
         state = "ok" if exc is None else type(exc).__name__
