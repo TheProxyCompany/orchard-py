@@ -256,6 +256,7 @@ class ChatFormatter:
         prefill: str | None = None,
         tools: list[dict[str, Any]] | None = None,
         reasoning_effort: str | None = None,
+        continue_final_message: bool = False,
     ) -> str:
         """
         Applies the loaded chat template to a conversation.
@@ -274,7 +275,8 @@ class ChatFormatter:
         context = {
             "interactions": conversation,
             "messages": conversation,
-            "add_generation_prompt": add_generation_prompt,
+            "add_generation_prompt": add_generation_prompt and not continue_final_message,
+            "continue_final_message": continue_final_message,
             "begin_of_text": self.control_tokens.begin_of_text,
             "end_of_sequence": self.control_tokens.end_of_sequence,
             "end_of_message": self.control_tokens.end_of_message,

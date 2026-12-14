@@ -1,0 +1,7 @@
+{
+  "reasoning": "think",
+  "content": "answer",
+  "generated": "think<ctrl2>answer<ctrl3>{\"name\":\"echo\",\"arguments\":{\"value\":\"ok\"}}<ctrl4>",
+  "token_ids": [110, 6, 109, 7, 107, 111, 108, 8],
+  "calls": [{"name": "echo", "arguments": {"value": "ok"}}]
+}
