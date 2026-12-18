@@ -20,6 +20,8 @@ from huggingface_hub.errors import LocalEntryNotFoundError
 
 logger = logging.getLogger(__name__)
 
+MODEL_ALIASES = {"caramel-2": "naklecha/caramel-2"}
+
 __all__ = [
     "ModelResolutionError",
     "ModelResolver",
@@ -117,7 +119,7 @@ class ModelResolver:
             return resolved
 
         # 2. Treat as HF repo ID
-        resolved = self._resolve_huggingface(identifier)
+        resolved = self._resolve_huggingface(MODEL_ALIASES.get(identifier, identifier))
         self._resolved_cache[cache_key] = resolved
         return resolved
 
@@ -312,6 +314,16 @@ class ModelResolver:
 
     @staticmethod
     def _ensure_hf_weights_complete(model_dir: Path) -> None:
+        if (model_dir / "config.json").is_file():
+            try:
+                config = ModelResolver._load_config(model_dir)
+            except (ValueError, OSError) as exc:
+                raise IncompleteSnapshotError("Unreadable snapshot config.json") from exc
+            if ModelResolver._normalize_config(config).get("model_type") == "caramel2":
+                for component in ("model.safetensors", "vocoder.safetensors", "voices.safetensors", "tokenizer.json"):
+                    if not ModelResolver._is_materialized_weight_file(model_dir / component):
+                        raise IncompleteSnapshotError(f"Caramel checkpoint is missing {component}.")
+                return
         model_index_path = model_dir / "model_index.json"
         if model_index_path.is_file():
             try:
@@ -351,11 +363,10 @@ class ModelResolver:
                         raise IncompleteSnapshotError(
                             f"Cached HuggingFace snapshot '{model_dir}' is missing component config '{cfg_candidates[0]}'."
                         )
-                    if not is_non_weight:
-                        if not list(comp_dir.rglob("*.safetensors")):
-                            raise IncompleteSnapshotError(
-                                f"Cached HuggingFace snapshot '{model_dir}' component '{key}' has no safetensors weights."
-                            )
+                    if not is_non_weight and not any(comp_dir.rglob("*.safetensors")):
+                        raise IncompleteSnapshotError(
+                            f"Cached HuggingFace snapshot '{model_dir}' component '{key}' has no safetensors weights."
+                        )
 
         index_files = sorted(model_dir.rglob("*.safetensors.index.json"))
         for index_file in index_files:
@@ -383,20 +394,22 @@ class ModelResolver:
                 )
 
         single_file = model_dir / "model.safetensors"
-        if single_file.exists() or single_file.is_symlink():
-            if not ModelResolver._is_materialized_weight_file(single_file):
-                raise IncompleteSnapshotError(
-                    f"Cached HuggingFace snapshot '{model_dir}' has an incomplete model.safetensors."
-                )
+        if (
+            single_file.exists() or single_file.is_symlink()
+        ) and not ModelResolver._is_materialized_weight_file(single_file):
+            raise IncompleteSnapshotError(
+                f"Cached HuggingFace snapshot '{model_dir}' has an incomplete model.safetensors."
+            )
 
         safetensors = sorted(model_dir.rglob("*.safetensors"))
         if safetensors:
             for path in safetensors:
-                if re.search(r"-\d+-of-\d+\.safetensors$", path.name):
-                    if not list(path.parent.glob("*.safetensors.index.json")):
-                        raise IncompleteSnapshotError(
-                            f"Cached HuggingFace snapshot '{model_dir}' has sharded safetensors '{path.name}' without a .safetensors.index.json manifest."
-                        )
+                if re.search(r"-\d+-of-\d+\.safetensors$", path.name) and not any(
+                    path.parent.glob("*.safetensors.index.json")
+                ):
+                    raise IncompleteSnapshotError(
+                        f"Cached HuggingFace snapshot '{model_dir}' has sharded safetensors '{path.name}' without a .safetensors.index.json manifest."
+                    )
             incomplete = [
                 path
                 for path in safetensors
@@ -478,6 +491,8 @@ class ModelResolver:
     @staticmethod
     def _normalize_config(config: dict) -> dict:
         """Normalize known non-HF model config shapes into Orchard model types."""
+        if "model_type" not in config and config.get("model") == "caramel-2":
+            return {**config, "model_type": "caramel2"}
         if ModelResolver._is_parakeet_tdt_config(config):
             config = dict(config)
             config["model_type"] = "parakeet_tdt"
@@ -602,7 +617,7 @@ class ModelResolver:
                 return
         except LocalEntryNotFoundError:
             pass
-        except Exception as e:
+        except (OSError, ValueError) as e:
             logger.warning(f"Failed to read cached tokenizer from {repo_id}: {e}")
 
         try:
@@ -618,7 +633,7 @@ class ModelResolver:
 
             logger.info(f"Tokenizer files copied from {repo_id} to {target_dir.name}")
 
-        except Exception as e:
+        except (OSError, ValueError, RuntimeError) as e:
             logger.warning(f"Failed to fetch tokenizer from {repo_id}: {e}")
 
     @staticmethod
@@ -675,7 +690,7 @@ class ModelResolver:
                 if str(model_dir) in sys.path:
                     sys.path.remove(str(model_dir))
 
-        except Exception as e:
+        except (ImportError, OSError, SyntaxError, TypeError, ValueError) as e:
             logger.warning(f"Failed to load Python config from {config_py}: {e}")
             return None
 

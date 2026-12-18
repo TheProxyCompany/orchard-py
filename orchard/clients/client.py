@@ -96,7 +96,8 @@ class AudioClient:
         reference_audio: bytes | bytearray | memoryview | None = None,
         language: str | None = None,
         speaker: str | None = None,
-        sample_rate: int = 24000,
+        tone: str | None = None,
+        sample_rate: int | None = None,
         max_output_tokens: int = 8192,
         stream: bool = False,
         **options: Any,
@@ -104,7 +105,9 @@ class AudioClient:
         modal_options = {
             "language": language,
             "speaker": speaker,
+            "tone": tone,
             "sample_rate": sample_rate,
+            "streaming": stream,
             **options,
         }
         audio_buffers = [bytes(reference_audio)] if reference_audio is not None else []
@@ -127,7 +130,7 @@ class AudioClient:
         reference_audio: bytes | bytearray | memoryview | None = None,
         language: str | None = None,
         speaker: str | None = None,
-        sample_rate: int = 24000,
+        sample_rate: int | None = None,
         max_output_tokens: int = 8192,
         stream: bool = False,
         **options: Any,
@@ -415,6 +418,11 @@ class Client:
             clean_options = {
                 key: value for key, value in modal_options.items() if value is not None
             }
+            if request_type == "audio" and info.formatter and "speaker" in clean_options:
+                aliases = info.formatter.capabilities.get("audio_generation", {}).get("voice_aliases", {})
+                speaker = clean_options["speaker"]
+                if isinstance(speaker, str):
+                    clean_options["speaker"] = aliases.get(speaker, speaker)
             modal_options_json = json.dumps(
                 clean_options,
                 separators=(",", ":"),
