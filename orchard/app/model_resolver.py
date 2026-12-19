@@ -16,7 +16,7 @@ from typing import Any
 
 from huggingface_hub import snapshot_download
 from huggingface_hub.constants import HF_HUB_CACHE
-from huggingface_hub.errors import LocalEntryNotFoundError
+from huggingface_hub.errors import HfHubHTTPError, LocalEntryNotFoundError
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +39,20 @@ class ResolvedModel:
     metadata: dict[str, str] = field(default_factory=dict)
     hf_repo: str | None = None
     formatter_config: dict[str, Any] | None = None
+
+
+def download_snapshot(repo_id: str, **options: Any) -> str:
+    try:
+        return snapshot_download(repo_id, **options)
+    except HfHubHTTPError as error:
+        if (
+            options.get("token") is False
+            or error.response is None
+            or error.response.status_code != 401
+        ):
+            raise
+    options["token"] = False
+    return snapshot_download(repo_id, **options)
 
 
 class ModelResolutionError(RuntimeError):
@@ -245,7 +259,7 @@ class ModelResolver:
             # Download from HuggingFace Hub
             try:
                 path = Path(
-                    snapshot_download(
+                    download_snapshot(
                         repo_id, local_files_only=False, allow_patterns=allow_patterns
                     )
                 )
@@ -622,7 +636,7 @@ class ModelResolver:
 
         try:
             tokenizer_path = Path(
-                snapshot_download(
+                download_snapshot(
                     repo_id,
                     allow_patterns=tokenizer_patterns,
                     local_files_only=False,

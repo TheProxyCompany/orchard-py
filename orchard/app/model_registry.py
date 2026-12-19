@@ -9,12 +9,11 @@ from enum import Enum, auto
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from huggingface_hub import snapshot_download
-
 from orchard.app.model_resolver import (
     ModelResolutionError,
     ModelResolver,
     ResolvedModel,
+    download_snapshot,
 )
 from orchard.engine.multiprocess import pid_is_alive, read_pid_file
 from orchard.formatter import ChatFormatter
@@ -321,7 +320,7 @@ class ModelRegistry:
 
                 try:
                     download_path = await asyncio.to_thread(
-                        snapshot_download,
+                        download_snapshot,
                         resolved.hf_repo or resolved.canonical_id,
                         local_files_only=False,
                         progress_callback=_progress_cb,  # type: ignore [reportCallIssue]
@@ -576,6 +575,10 @@ class ModelRegistry:
 
     def update_capabilities(self, model_id: str, capabilities: dict | None) -> None:
         """Update persisted capabilities for a given model."""
+        # Both a load_model reply and a model_loaded event come through here,
+        # before the caller that waits for the model is woken, so its first
+        # request already knows what the engine advertises.
+        self._ipc_state.note_engine_capabilities(capabilities)
         if not capabilities:
             return
 
@@ -587,6 +590,10 @@ class ModelRegistry:
 
         normalized: dict[str, list[int]] = {}
         for name, value in capabilities.items():
+            if name == "lossless_responses":
+                # Describes the engine (IPCState.note_engine_capabilities),
+                # not a control token of this model.
+                continue
             if isinstance(value, list | tuple):
                 normalized[str(name)] = [int(v) for v in value]
             else:

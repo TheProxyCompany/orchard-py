@@ -1,12 +1,16 @@
+import asyncio
+import json
 import logging
 import random
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request, status
 from fastapi.responses import JSONResponse
+from sse_starlette.sse import EventSourceResponse
 
 from orchard.app.ipc_dispatch import EngineDisconnectedError
 from orchard.ipc.serialization import _build_request_payload
+from orchard.ipc.utils import normalise_delta_payload, release_delta_resources
 from orchard.server.dependencies import IPCStateDep, ModelRegistryDep
 from orchard.server.exceptions import InferenceError
 from orchard.server.models.chat.logprobs import ChatCompletionLogProbs
@@ -16,13 +20,19 @@ from orchard.server.models.completions import (
     CompletionRequest,
     CompletionResponse,
     CompletionUsage,
+    generate_completion_id,
+    get_current_timestamp,
 )
 from orchard.server.routes._common import (
     _ModelNotReadyError,
+    managed_stream_session,
     resolve_model,
     run_non_streaming_request,
 )
-from orchard.server.routes.chat import gather_non_streaming_batch_response
+from orchard.server.routes.chat import (
+    _StreamedMessageText,
+    gather_non_streaming_batch_response,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -40,16 +50,12 @@ async def handle_completion_request(
     http_request: Request,
     ipc_state: IPCStateDep,
     model_registry: ModelRegistryDep,
-) -> CompletionResponse | JSONResponse:
+) -> CompletionResponse | JSONResponse | EventSourceResponse:
     """Handles requests to the `/v1/completions` endpoint."""
     logger.info("Handling completion request for model: %s", request.model)
 
-    if request.stream:
-        logger.warning("Streaming requested for /completions but not supported.")
-        raise HTTPException(
-            status_code=status.HTTP_501_NOT_IMPLEMENTED,
-            detail="Streaming is not supported in this version.",
-        )
+    if request.stream and request.best_of is not None and request.best_of != request.n:
+        raise HTTPException(400, "Streaming cannot rank candidates before they finish.")
 
     prompts = _normalize_prompt_inputs(request.prompt)
 
@@ -166,8 +172,21 @@ async def handle_completion_request(
             model_path=model_path,
             request_type="generation",
             response_channel_id=response_channel_id,
+            lossless_responses=ipc_state.lossless_responses,
             prompts=prompt_payloads,
         )
+
+        if request.stream:
+            return EventSourceResponse(
+                _stream_completions(
+                    ipc_state,
+                    current_request_id,
+                    request_bytes,
+                    request,
+                    len(prompts),
+                    model_info.releases_held_text,
+                )
+            )
 
         response_data = await run_non_streaming_request(
             http_request,
@@ -270,3 +289,70 @@ def _extract_logprob_values(
         except (TypeError, ValueError):
             continue
     return values or None
+
+
+async def _stream_completions(
+    ipc_state: IPCStateDep,
+    request_id: int,
+    payload: bytes,
+    request: CompletionRequest,
+    prompt_count: int,
+    released_text: bool,
+):
+    pending = {
+        (p, c): _StreamedMessageText()
+        for p in range(prompt_count)
+        for c in range(request.n)
+    }
+    header = {
+        "id": generate_completion_id(),
+        "created": get_current_timestamp(),
+        "model": request.model,
+        "object": "text_completion",
+    }
+    async with managed_stream_session(
+        ipc_state,
+        request_id,
+        asyncio.Queue(),
+        cancel_on_exit=True,
+        completed=lambda: not pending,
+    ) as queue:
+        try:
+            await ipc_state.send_request(payload)
+            while pending:
+                delta = await ipc_state.next_delta(queue)
+                try:
+                    normalise_delta_payload(delta)
+                    p = int(delta.get("prompt_index") or 0)
+                    c = int(delta.get("candidate_index") or 0)
+                    state = pending[p, c]
+                    text = (
+                        state.of(delta) if released_text else delta.get("content") or ""
+                    )
+                    reason = None
+                    if delta.get("is_final_delta"):
+                        del pending[p, c]
+                        reason = delta.get("finish_reason") or "stop"
+                    probabilities = delta.get("top_logprobs") or []
+                    values = [
+                        float(item.get("logprob", item.get("probability")))
+                        for item in probabilities
+                        if item.get("token") == delta.get("content")
+                    ]
+                    choice = CompletionChoice(
+                        index=p * request.n + c,
+                        text=text,
+                        finish_reason=reason,
+                        logprobs=values or None,
+                    )
+                finally:
+                    queue.task_done()
+                    release_delta_resources(delta)
+                yield {"data": json.dumps({**header, "choices": [choice.model_dump()]})}
+        except (EngineDisconnectedError, TimeoutError, InferenceError) as exc:
+            yield {
+                "data": json.dumps(
+                    {"error": {"message": str(exc) or "Completion timed out"}}
+                )
+            }
+    yield {"data": "[DONE]"}
