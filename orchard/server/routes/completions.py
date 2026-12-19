@@ -323,6 +323,14 @@ async def _stream_completions(
                 delta = await ipc_state.next_delta(queue)
                 try:
                     normalise_delta_payload(delta)
+                    if (delta.get("finish_reason") or "").lower() == "error":
+                        raise InferenceError(
+                            delta.get("error_message")
+                            or delta.get("error")
+                            or delta.get("content")
+                            or delta.get("message")
+                            or "Inference request failed."
+                        )
                     p = int(delta.get("prompt_index") or 0)
                     c = int(delta.get("candidate_index") or 0)
                     state = pending[p, c]
