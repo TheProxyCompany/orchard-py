@@ -251,7 +251,6 @@ async def handle_completion_request(
     )
 
     try:
-        logger.debug("Submitting batched request %d to C++ engine", current_request_id)
         request_bytes = _build_request_payload(
             request_id=current_request_id,
             model_id=canonical_id,
