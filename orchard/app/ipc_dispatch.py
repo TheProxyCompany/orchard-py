@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import anyio
 import pynng
 
 from orchard import defaults
@@ -209,12 +210,17 @@ class IPCState:
     async def send_request(self, request_bytes: bytes) -> None:
         socket = self.request_socket
         if socket is None:
-            raise RuntimeError("Request socket is not initialized.")
+            raise EngineDisconnectedError("Request socket is not initialized.")
         if self.engine_dead:
             raise EngineDisconnectedError(
                 "Engine process is dead; cannot submit new requests."
             )
-        await self._run_socket_op(lambda: socket.asend(request_bytes))
+        try:
+            await self._run_socket_op(lambda: socket.asend(request_bytes))
+        except pynng.Closed as exc:
+            raise EngineDisconnectedError("Request socket closed.") from exc
+        except pynng.NNGException as exc:
+            raise RuntimeError(str(exc)) from exc
 
     async def get_next_request_id(self) -> int:
         """Atomically increments and returns the next request ID."""
@@ -326,6 +332,20 @@ class IPCState:
             )
         return response
 
+    async def cancel_request_for_cleanup(self, request_id: int) -> None:
+        # Disconnect cancels the SSE task group. Bound the lock and send too.
+        with anyio.CancelScope(shield=True):
+            try:
+                await asyncio.wait_for(
+                    self.cancel_request(request_id, timeout=None), timeout=2.0
+                )
+            except TimeoutError:
+                logger.warning("Timed out cancelling PIE request %d.", request_id)
+            except Exception:
+                logger.debug(
+                    "Failed to cancel PIE request %d.", request_id, exc_info=True
+                )
+
     async def cancel_model_load(
         self,
         requested_id: str,
@@ -422,7 +442,11 @@ class IPCState:
         if event_name == "telemetry" and ctx is not None:
             previous = ctx.last_telemetry
             pid = payload.get("health", {}).get("pid")
-            if isinstance(pid, int) and previous and previous.get("health", {}).get("pid") == pid:
+            if (
+                isinstance(pid, int)
+                and previous
+                and previous.get("health", {}).get("pid") == pid
+            ):
                 old_queues = previous.get("queues", {})
                 new_queues = payload.get("queues", {})
                 for counter in ("gpu_command_buffers_completed", "responses_delivered"):

@@ -1,7 +1,7 @@
-import asyncio
 import json
 import logging
 import random
+from collections.abc import AsyncGenerator
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request, status
@@ -10,7 +10,10 @@ from sse_starlette.sse import EventSourceResponse
 
 from orchard.app.ipc_dispatch import EngineDisconnectedError
 from orchard.ipc.serialization import _build_request_payload
-from orchard.ipc.utils import normalise_delta_payload, release_delta_resources
+from orchard.ipc.utils import (
+    normalise_delta_payload,
+    release_delta_resources,
+)
 from orchard.server.dependencies import IPCStateDep, ModelRegistryDep
 from orchard.server.exceptions import InferenceError
 from orchard.server.models.chat.logprobs import ChatCompletionLogProbs
@@ -24,10 +27,11 @@ from orchard.server.models.completions import (
     get_current_timestamp,
 )
 from orchard.server.routes._common import (
+    StreamSession,
     _ModelNotReadyError,
-    managed_stream_session,
     resolve_model,
     run_non_streaming_request,
+    stream_request,
 )
 from orchard.server.routes.chat import (
     _StreamedMessageText,
@@ -178,13 +182,17 @@ async def handle_completion_request(
 
         if request.stream:
             return EventSourceResponse(
-                _stream_completions(
+                stream_request(
                     ipc_state,
                     current_request_id,
                     request_bytes,
-                    request,
-                    len(prompts),
-                    model_info.releases_held_text,
+                    lambda session: _stream_completions(
+                        ipc_state,
+                        session,
+                        request,
+                        len(prompts),
+                        model_info.releases_held_text,
+                    ),
                 )
             )
 
@@ -293,12 +301,11 @@ def _extract_logprob_values(
 
 async def _stream_completions(
     ipc_state: IPCStateDep,
-    request_id: int,
-    payload: bytes,
+    session: StreamSession,
     request: CompletionRequest,
     prompt_count: int,
     released_text: bool,
-):
+) -> AsyncGenerator[dict[str, str], None]:
     pending = {
         (p, c): _StreamedMessageText()
         for p in range(prompt_count)
@@ -310,57 +317,52 @@ async def _stream_completions(
         "model": request.model,
         "object": "text_completion",
     }
-    async with managed_stream_session(
-        ipc_state,
-        request_id,
-        asyncio.Queue(),
-        cancel_on_exit=True,
-        completed=lambda: not pending,
-    ) as queue:
-        try:
-            await ipc_state.send_request(payload)
-            while pending:
-                delta = await ipc_state.next_delta(queue)
-                try:
-                    normalise_delta_payload(delta)
-                    if (delta.get("finish_reason") or "").lower() == "error":
-                        raise InferenceError(
-                            delta.get("error_message")
-                            or delta.get("error")
-                            or delta.get("content")
-                            or delta.get("message")
-                            or "Inference request failed."
-                        )
-                    p = int(delta.get("prompt_index") or 0)
-                    c = int(delta.get("candidate_index") or 0)
-                    state = pending[p, c]
-                    text = (
-                        state.of(delta) if released_text else delta.get("content") or ""
+    try:
+        if session.submission_error:
+            raise InferenceError(session.submission_error)
+        while pending:
+            delta = await ipc_state.next_delta(session.queue)
+            try:
+                normalise_delta_payload(delta)
+                p = int(delta.get("prompt_index") or 0)
+                c = int(delta.get("candidate_index") or 0)
+                if (delta.get("finish_reason") or "").lower() == "error":
+                    pending.pop((p, c), None)
+                    session.cancel_on_exit = bool(pending)
+                    raise InferenceError(
+                        delta.get("error_message")
+                        or delta.get("error")
+                        or delta.get("content")
+                        or delta.get("message")
+                        or "Inference request failed."
                     )
-                    reason = None
-                    if delta.get("is_final_delta"):
-                        del pending[p, c]
-                        reason = delta.get("finish_reason") or "stop"
-                    probabilities = delta.get("top_logprobs") or []
-                    values = [
-                        float(item.get("logprob", item.get("probability")))
-                        for item in probabilities
-                        if item.get("token") == delta.get("content")
-                    ]
-                    choice = CompletionChoice(
-                        index=p * request.n + c,
-                        text=text,
-                        finish_reason=reason,
-                        logprobs=values or None,
-                    )
-                finally:
-                    queue.task_done()
-                    release_delta_resources(delta)
-                yield {"data": json.dumps({**header, "choices": [choice.model_dump()]})}
-        except (EngineDisconnectedError, TimeoutError, InferenceError) as exc:
-            yield {
-                "data": json.dumps(
-                    {"error": {"message": str(exc) or "Completion timed out"}}
+                state = pending[p, c]
+                text = state.of(delta) if released_text else delta.get("content") or ""
+                reason = None
+                if delta.get("is_final_delta"):
+                    del pending[p, c]
+                    session.cancel_on_exit = bool(pending)
+                    reason = delta.get("finish_reason") or "stop"
+                probabilities = delta.get("top_logprobs") or []
+                values = [
+                    float(item.get("logprob", item.get("probability")))
+                    for item in probabilities
+                    if item.get("token") == delta.get("content")
+                ]
+                choice = CompletionChoice(
+                    index=p * request.n + c,
+                    text=text,
+                    finish_reason=reason,
+                    logprobs=values or None,
                 )
-            }
+            finally:
+                session.queue.task_done()
+                release_delta_resources(delta)
+            yield {"data": json.dumps({**header, "choices": [choice.model_dump()]})}
+    except (EngineDisconnectedError, TimeoutError, InferenceError) as exc:
+        yield {
+            "data": json.dumps(
+                {"error": {"message": str(exc) or "Completion timed out"}}
+            )
+        }
     yield {"data": "[DONE]"}

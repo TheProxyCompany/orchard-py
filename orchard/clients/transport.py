@@ -10,7 +10,14 @@ import sys
 import threading
 import time
 from array import array
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Iterable,
+    Iterator,
+)
 from dataclasses import dataclass
 from typing import Any, TypeVar
 
@@ -319,14 +326,7 @@ class ClientTransport:
         return self._sync_submit(self.acancel_model_load(model_id))
 
     async def _cancel_request_for_cleanup(self, request_id: int) -> None:
-        try:
-            await self.acancel_request(request_id)
-        except Exception:
-            logger.debug(
-                "Failed to cancel interrupted PIE request %d.",
-                request_id,
-                exc_info=True,
-            )
+        await self._ipc_state.cancel_request_for_cleanup(request_id)
 
     def _sync_submit(self, coro: Any) -> Any:
         if (
@@ -555,7 +555,7 @@ class ClientTransport:
         response_queue: asyncio.Queue[ResponseDeltaDict],
         expected_final_prompt_count: int = 1,
         on_cancel: Callable[[], Awaitable[None]] | None = None,
-    ) -> AsyncIterator[ClientDelta]:
+    ) -> AsyncGenerator[ClientDelta, None]:
         """The core async stream processor."""
         completed_prompt_indexes: set[int] = set()
         completed = False

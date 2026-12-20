@@ -3,11 +3,10 @@ import builtins
 import json
 import logging
 import random
-from collections.abc import AsyncIterable
-from contextlib import AsyncExitStack
+from collections.abc import AsyncGenerator, AsyncIterable
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, HTTPException, Request, status
 from fastapi.responses import JSONResponse
 from sse_starlette.sse import EventSourceResponse
 
@@ -68,9 +67,11 @@ from orchard.server.models.responses import (
     get_current_timestamp,
 )
 from orchard.server.routes._common import (
+    StreamSession,
     _ModelNotReadyError,
-    managed_stream_session,
     resolve_model,
+    run_non_streaming_request,
+    stream_request,
 )
 
 logger = logging.getLogger(__name__)
@@ -86,6 +87,7 @@ responses_router = APIRouter()
 )
 async def handle_response_request(
     request: ResponseRequest,
+    http_request: Request,
     ipc_state: IPCStateDep,
     model_registry: ModelRegistryDep,
 ) -> ResponseObject | EventSourceResponse | JSONResponse:
@@ -252,19 +254,6 @@ async def handle_response_request(
         else {"start": "", "end": ""}
     )
 
-    response_queue: asyncio.Queue[ResponseDeltaDict] = asyncio.Queue()
-    request_completed = False
-    exit_stack = AsyncExitStack()
-    await exit_stack.enter_async_context(
-        managed_stream_session(
-            ipc_state,
-            current_request_id,
-            response_queue,
-            cancel_on_exit=True,
-            completed=lambda: request_completed,
-        )
-    )
-
     try:
         prompt_bytes = prompt_text.encode("utf-8")
         capabilities_payload = [
@@ -322,46 +311,32 @@ async def handle_response_request(
             prompts=[prompt_payload],
         )
 
-        await ipc_state.send_request(request_bytes)
-        logger.info(
-            "Submitted responses request %d with %d layout segments (%d images).",
-            current_request_id,
-            len(layout_segments),
-            len(image_buffers),
-        )
-
         if request.stream:
-            logger.debug(
-                "Starting streaming response for request %d", current_request_id
-            )
-            response_id = generate_response_id()
-
-            async def event_stream() -> AsyncIterable[dict[str, str]]:
-                nonlocal request_completed
-                try:
-                    async for event in stream_response_generator(
+            return EventSourceResponse(
+                stream_request(
+                    ipc_state,
+                    current_request_id,
+                    request_bytes,
+                    lambda session: stream_response_generator(
                         request_id=current_request_id,
-                        queue=response_queue,
+                        session=session,
                         ipc_state=ipc_state,
-                        response_id=response_id,
+                        response_id=generate_response_id(),
                         model_name=request.model,
                         stream_tokens=request.stream_tokens,
-                    ):
-                        yield event
-                    request_completed = True
-                finally:
-                    await exit_stack.aclose()
-
-            return EventSourceResponse(
-                content=event_stream(),
-                media_type="text/event-stream",
+                    ),
+                )
             )
 
-        # Non-streaming path
-        aggregated = await gather_non_streaming_response(
-            current_request_id, response_queue, ipc_state
+        aggregated = await run_non_streaming_request(
+            http_request,
+            ipc_state,
+            current_request_id,
+            request_bytes,
+            lambda response_queue: gather_non_streaming_response(
+                current_request_id, response_queue, ipc_state
+            ),
         )
-
         usage = ResponseUsage(
             input_tokens=aggregated["prompt_tokens"],
             output_tokens=aggregated["completion_tokens"],
@@ -403,14 +378,10 @@ async def handle_response_request(
         )
 
         logger.info("Response request %d completed successfully.", current_request_id)
-        request_completed = True
-        await exit_stack.aclose()
         return response
     except HTTPException:
-        await exit_stack.aclose()
         raise
     except (InferenceError, EngineDisconnectedError) as exc:
-        await exit_stack.aclose()
         logger.error(
             "Inference error during response request %d: %s",
             current_request_id,
@@ -421,7 +392,6 @@ async def handle_response_request(
             detail=str(exc),
         ) from exc
     except Exception as exc:  # pragma: no cover - defensive
-        await exit_stack.aclose()
         logger.exception(
             "Failed to process multimodal response request %d",
             current_request_id,
@@ -645,12 +615,12 @@ def _build_output_items(
 
 async def stream_response_generator(
     request_id: int,
-    queue: asyncio.Queue[ResponseDeltaDict],
+    session: StreamSession,
     ipc_state: IPCStateDep,
     response_id: str,
     model_name: str,
     stream_tokens: bool = False,
-) -> AsyncIterable[dict[str, str]]:
+) -> AsyncGenerator[dict[str, str], None]:
     """Generate Open Responses SSE events from PIE deltas with state_events."""
     stream_state = ResponseStreamState(response_id=response_id, model=model_name)
 
@@ -670,26 +640,23 @@ async def stream_response_generator(
         )
     )
 
-    error_occurred = False
-    error_detail: str | None = None
+    error_detail = session.submission_error
     finish_reason: str | None = None
     # `content` is the reply only for a sequence that never sends state events,
     # which is known when the stream ends; it is collected until the first one.
     pending_content = ""
     saw_state_events = False
 
-    while True:
+    while error_detail is None:
         try:
-            delta = await ipc_state.next_delta(queue)
+            delta = await ipc_state.next_delta(session.queue)
         except EngineDisconnectedError as exc:
-            error_occurred = True
             error_detail = str(exc)
             break
         except TimeoutError:
             logger.error(
                 "Timeout waiting for delta for streaming request %d", request_id
             )
-            error_occurred = True
             error_detail = "Timeout receiving response from engine."
             break
         else:
@@ -698,14 +665,14 @@ async def stream_response_generator(
                     continue
 
                 if delta.get("error"):
-                    error_occurred = True
+                    session.cancel_on_exit = False
                     error_detail = str(delta["error"])
                     break
 
                 status_value = str(delta.get("status", "")).lower()
                 finish_value = str(delta.get("finish_reason", "")).lower()
                 if status_value == "error" or finish_value == "error":
-                    error_occurred = True
+                    session.cancel_on_exit = False
                     error_detail = str(
                         delta.get("content")
                         or delta.get("message")
@@ -714,6 +681,8 @@ async def stream_response_generator(
                     )
                     break
 
+                if delta.get("is_final_delta"):
+                    session.cancel_on_exit = False
                 if stream_tokens:
                     for token_id in delta.get("tokens") or []:
                         yield _format_sse_event(
@@ -760,11 +729,11 @@ async def stream_response_generator(
                     )
                     break
             finally:
-                queue.task_done()
+                session.queue.task_done()
                 if delta:
                     release_delta_resources(delta)
 
-    if not error_occurred and not saw_state_events and pending_content:
+    if error_detail is None and not saw_state_events and pending_content:
         for event in content_only_message_events(pending_content):
             async for sse_event in _process_state_event_for_streaming(
                 event, stream_state
@@ -778,7 +747,7 @@ async def stream_response_generator(
         yield _format_sse_event(event)
 
     # Emit final response event
-    if error_occurred:
+    if error_detail is not None:
         stream_state.status = OutputStatus.FAILED
         yield _format_sse_event(
             ResponseFailedEvent(
@@ -786,13 +755,12 @@ async def stream_response_generator(
                 response=stream_state.snapshot(),
             )
         )
-        if error_detail:
-            yield _format_sse_event(
-                StreamErrorEvent(
-                    sequence_number=stream_state.next_sequence_number(),
-                    error={"message": error_detail, "type": "inference_error"},
-                )
+        yield _format_sse_event(
+            StreamErrorEvent(
+                sequence_number=stream_state.next_sequence_number(),
+                error={"message": error_detail, "type": "inference_error"},
             )
+        )
     else:
         # Set completed_at timestamp
         stream_state.completed_at = get_current_timestamp()
