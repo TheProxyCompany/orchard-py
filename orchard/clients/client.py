@@ -1433,26 +1433,27 @@ class Client:
         if not saw_state_events:
             return "".join(filter(None, (delta.content or "" for delta in deltas)))
 
-        parts: list[str] = []
-        completed_value: str | None = None
+        items_order: list[tuple[int, str]] = []
+        items_text: dict[tuple[int, str], str] = {}
         for delta in deltas:
             for event in delta.state_events:
-                if (
-                    event.get("item_type") == "message"
-                    and event.get("event_type") == "content_delta"
-                ):
-                    parts.append(str(event.get("delta", "")))
-                elif (
-                    event.get("item_type") == "message"
-                    and event.get("event_type") == "item_completed"
-                    and "value" in event
-                ):
-                    completed_value = str(event["value"])
-        if parts:
-            return "".join(parts)
-        if completed_value is not None:
-            return completed_value
-        return "".join(parts)
+                if event.get("item_type") != "message":
+                    continue
+                key = (
+                    int(event.get("output_index") or 0),
+                    str(event.get("identifier") or "message"),
+                )
+                if key not in items_text:
+                    items_order.append(key)
+                    items_text[key] = ""
+                event_type = event.get("event_type")
+                if event_type == "content_delta":
+                    items_text[key] += str(event.get("delta", ""))
+                elif event_type == "item_completed" and event.get("value") is not None:
+                    completed = str(event["value"])
+                    if completed:
+                        items_text[key] = completed
+        return "".join(items_text[key] for key in items_order)
 
     @staticmethod
     def _aggregate_structured_items(

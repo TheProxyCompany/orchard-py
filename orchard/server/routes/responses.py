@@ -922,7 +922,37 @@ async def _process_state_event_for_streaming(
 
     if event_type == "item_completed":
         item.status = OutputStatus.COMPLETED
-        if item_type == "reasoning":
+        if item_type == "message" and event.get("value") is not None:
+            previous_content = item.accumulated_content
+            completed_content = (
+                event["value"]
+                if isinstance(event["value"], str)
+                else json.dumps(event["value"], ensure_ascii=False)
+            )
+            if (
+                completed_content.startswith(previous_content)
+                and len(completed_content) > len(previous_content)
+            ):
+                yield _format_sse_event(
+                    OutputTextDeltaEvent(
+                        sequence_number=stream_state.next_sequence_number(),
+                        item_id=item.item_id,
+                        output_index=output_index,
+                        content_index=0,
+                        delta=completed_content[len(previous_content) :],
+                    )
+                )
+            if completed_content:
+                item.accumulated_content = completed_content
+        elif item_type == "reasoning":
+            if event.get("value") is not None:
+                completed_reasoning = (
+                    event["value"]
+                    if isinstance(event["value"], str)
+                    else json.dumps(event["value"], ensure_ascii=False)
+                )
+                if completed_reasoning:
+                    item.accumulated_content = completed_reasoning
             item.accumulated_content = item.accumulated_content.strip()
         if item_type == "message":
             yield _format_sse_event(
