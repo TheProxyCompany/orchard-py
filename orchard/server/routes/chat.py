@@ -4,11 +4,10 @@ import logging
 import os
 import random
 from collections import defaultdict
-from collections.abc import AsyncIterable, Sequence
-from contextlib import AsyncExitStack
+from collections.abc import AsyncGenerator, Sequence
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, HTTPException, Request, status
 from fastapi.responses import JSONResponse
 from sse_starlette.sse import EventSourceResponse
 
@@ -40,9 +39,11 @@ from orchard.server.models.chat.output import (
 from orchard.server.models.reasoning import DEFAULT_BOOLEAN_REASONING_EFFORT
 from orchard.server.models.tools import ToolCall
 from orchard.server.routes._common import (
+    StreamSession,
     _ModelNotReadyError,
-    managed_stream_session,
     resolve_model,
+    run_non_streaming_request,
+    stream_request,
 )
 from orchard.server.utils.batching import normalize_chat_request
 
@@ -65,6 +66,7 @@ def _dedupe_stop_sequences(raw_stop: list[str] | str | None) -> list[str]:
 )
 async def handle_completion_request(
     request: ChatCompletionRequest,
+    http_request: Request,
     ipc_state: IPCStateDep,
     model_registry: ModelRegistryDep,
 ) -> ChatCompletionResponse | EventSourceResponse | JSONResponse:
@@ -237,40 +239,25 @@ async def handle_completion_request(
     logger.debug("Generated request ID: %d", current_request_id)
     response_channel_id = ipc_state.response_channel_id or current_request_id
 
-    response_queue = asyncio.Queue[ResponseDeltaDict]()
-    request_completed = False
-    exit_stack = AsyncExitStack()
-    await exit_stack.enter_async_context(
-        managed_stream_session(
-            ipc_state,
-            current_request_id,
-            response_queue,
-            cancel_on_exit=True,
-            completed=lambda: request_completed,
-        )
-    )
-
     try:
-        logger.debug("Submitting batched request %d to C++ engine", current_request_id)
         request_bytes = _build_request_payload(
             request_id=current_request_id,
             model_id=canonical_id,
             model_path=model_path,
             request_type="generation",
             response_channel_id=response_channel_id,
+            lossless_responses=ipc_state.lossless_responses,
             prompts=prompt_payloads,
         )
-        await ipc_state.send_request(request_bytes)
-        logger.info("Submitted batched request %d successfully", current_request_id)
         if request.stream:
-            logger.debug("Handling streaming for request %d", current_request_id)
-
-            async def event_stream() -> AsyncIterable[dict[str, str]]:
-                nonlocal request_completed
-                try:
-                    async for chunk in stream_response_generator(
+            return EventSourceResponse(
+                stream_request(
+                    ipc_state,
+                    current_request_id,
+                    request_bytes,
+                    lambda session: stream_response_generator(
                         current_request_id,
-                        response_queue,
+                        session,
                         ipc_state,
                         request.model,
                         total_expected_sequences,
@@ -281,27 +268,25 @@ async def handle_completion_request(
                             request.stream_options
                             and request.stream_options.include_usage
                         ),
-                    ):
-                        yield chunk
-                    request_completed = True
-                finally:
-                    await exit_stack.aclose()
-
-            return EventSourceResponse(
-                content=event_stream(),
-                media_type="text/event-stream",
+                    ),
+                )
             )
 
-        logger.debug("Handling non-streaming for request %d", current_request_id)
-        response_data = await gather_non_streaming_batch_response(
-            current_request_id,
-            response_queue,
+        response_data = await run_non_streaming_request(
+            http_request,
             ipc_state,
-            fanout_counts,
-            final_candidate_counts,
-            canonical_id,
-            thinking_flags,
-            released_text=model_info.releases_held_text,
+            current_request_id,
+            request_bytes,
+            lambda response_queue: gather_non_streaming_batch_response(
+                current_request_id,
+                response_queue,
+                ipc_state,
+                fanout_counts,
+                final_candidate_counts,
+                canonical_id,
+                thinking_flags,
+                released_text=model_info.releases_held_text,
+            ),
         )
         usage = ChatCompletionUsage(
             input_tokens=response_data["prompt_tokens"],
@@ -320,14 +305,10 @@ async def handle_completion_request(
             usage=usage,
         )
         logger.info("Non-streaming request %d successful.", current_request_id)
-        request_completed = True
-        await exit_stack.aclose()
         return final_response
     except HTTPException:
-        await exit_stack.aclose()
         raise
     except (InferenceError, EngineDisconnectedError) as exc:
-        await exit_stack.aclose()
         logger.error(
             "Inference error during chat request %d: %s",
             current_request_id,
@@ -338,7 +319,6 @@ async def handle_completion_request(
             detail=str(exc),
         ) from exc
     except Exception as e:
-        await exit_stack.aclose()
         logger.exception("Error submitting request")
         raise HTTPException(
             status_code=500,
@@ -918,7 +898,7 @@ class _StreamedMessageText:
 
 async def stream_response_generator(
     request_id: int,
-    queue: asyncio.Queue[ResponseDeltaDict],
+    session: StreamSession,
     ipc_state: IPCStateDep,
     model_name: str,
     expected_sequences: int,
@@ -927,17 +907,12 @@ async def stream_response_generator(
     *,
     released_text: bool,
     include_usage: bool = False,
-) -> AsyncIterable[dict[str, str]]:
-    """
-    Generates Server-Sent Events (SSE) from the response queue.
-
-    This generator handles streaming responses from the C++ engine, converting
-    them to OpenAI-compatible SSE format. It ensures proper cleanup of resources
-    even in case of errors or client disconnections.
-
-    Each candidate's final chunk carries the complete `generation` record of its
-    reply (see `gather_non_streaming_batch_response`).
-    """
+) -> AsyncGenerator[dict[str, str], None]:
+    """Each candidate's final chunk carries its generation record when tokens are present."""
+    if session.submission_error:
+        yield {"data": json.dumps({"error": {"message": session.submission_error}})}
+        yield {"data": "[DONE]"}
+        return
     tokens_by_candidate: defaultdict[tuple[int, int], list[int]] = defaultdict(list)
     message_text_by_candidate: defaultdict[tuple[int, int], _StreamedMessageText] = (
         defaultdict(_StreamedMessageText)
@@ -949,9 +924,7 @@ async def stream_response_generator(
     cached_tokens: defaultdict[int, int] = defaultdict(int)
     generated_tokens: defaultdict[tuple[int, int], int] = defaultdict(int)
     reasoning_tokens: defaultdict[tuple[int, int], int] = defaultdict(int)
-    completed_sequences: set[int] = set()
-    completed_candidate_slots: set[tuple[int, int]] = set()
-    remaining_sequences = expected_sequences
+    finished: set[int | tuple[int, int]] = set()
     chat_completion_id = generate_chat_completion_id()
     created_at = get_current_timestamp()
     error_reported = False
@@ -959,7 +932,7 @@ async def stream_response_generator(
 
     while True:
         try:
-            delta_dict = await ipc_state.next_delta(queue)
+            delta_dict = await ipc_state.next_delta(session.queue)
         except EngineDisconnectedError as exc:
             logger.error("Engine disconnected during streaming request %d", request_id)
             if not error_reported:
@@ -988,6 +961,12 @@ async def stream_response_generator(
                 candidate_index = int(delta_dict.get("candidate_index", 0) or 0)
                 candidate_key = (prompt_index, candidate_index)
 
+                if delta_dict.get("is_final_delta"):
+                    sequence_id = delta_dict.get("sequence_id")
+                    finished.add(
+                        sequence_id if sequence_id is not None else candidate_key
+                    )
+                    session.cancel_on_exit = len(finished) < expected_sequences
                 normalise_delta_payload(delta_dict)
                 prompt_tokens[prompt_index] = max(
                     prompt_tokens[prompt_index],
@@ -1064,21 +1043,6 @@ async def stream_response_generator(
                     reasoning_tokens[candidate_key] = int(
                         delta_dict.get("reasoning_tokens") or 0
                     )
-                    sequence_id = delta_dict.get("sequence_id")
-
-                    if (
-                        sequence_id is not None
-                        and sequence_id not in completed_sequences
-                    ):
-                        completed_sequences.add(sequence_id)
-                        remaining_sequences -= 1
-                    elif (
-                        sequence_id is None
-                        and candidate_key not in completed_candidate_slots
-                    ):
-                        completed_candidate_slots.add(candidate_key)
-                        remaining_sequences -= 1
-
                     generation = None
                     if tokens_by_candidate[candidate_key]:
                         generation = {
@@ -1102,10 +1066,10 @@ async def stream_response_generator(
                     )
                     yield {"data": final_chunk.model_dump_json(exclude_none=True)}
                     error_reported = error_reported or finish_reason == "error"
-                    if remaining_sequences <= 0:
+                    if len(finished) >= expected_sequences:
                         break
             finally:
-                queue.task_done()
+                session.queue.task_done()
                 release_delta_resources(delta_dict)
 
     if include_usage:
