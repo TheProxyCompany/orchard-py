@@ -517,6 +517,7 @@ async def gather_non_streaming_batch_response(
                                 message_items[key] = completed
                                 completed_message_keys.add(key)
                     joined = "".join(span_deltas)
+                    delta_content = joined
                     if not released_text:
                         # Engines without released_text: top-level content is used
                         # only when it extends the span join on an uncompleted item
@@ -531,6 +532,7 @@ async def gather_non_streaming_batch_response(
                                 and delta_message_keys[-1] not in completed_message_keys
                             ):
                                 message_items[delta_message_keys[-1]] += extra_tail
+                                delta_content = content_field
                     # Reasoning-item spans are the reply's think block, aggregated as
                     # Client._aggregate_structured_items does.
                     for event in state_events:
