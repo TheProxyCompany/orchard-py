@@ -371,7 +371,6 @@ async def gather_non_streaming_batch_response(
         [
             {
                 "content": "",
-                "message_order": [],
                 "message_items": {},
                 "reasoning": {},
                 "tool_calls": {},
@@ -489,11 +488,10 @@ async def gather_non_streaming_batch_response(
                     # stay out of message content. Every candidate carries
                     # state events (forked candidates clone their steppers),
                     # so all candidates assemble through this branch.
-                    span_deltas: list[str] = []
-                    message_order: list[tuple[int, str]] = state["message_order"]
                     message_items: dict[tuple[int, str], str] = state["message_items"]
-                    delta_message_keys: list[tuple[int, str]] = []
-                    completed_message_keys: set[tuple[int, str]] = set()
+                    spans: list[str] = []
+                    completions: list[tuple[tuple[int, str], str]] = []
+                    last_span = None
                     for event in state_events:
                         if event.get("item_type") != "message":
                             continue
@@ -501,38 +499,29 @@ async def gather_non_streaming_batch_response(
                             int(event.get("output_index") or 0),
                             str(event.get("identifier") or "message"),
                         )
-                        if key not in message_items:
-                            message_order.append(key)
-                            message_items[key] = ""
-                        event_type = event.get("event_type")
-                        if event_type == "content_delta":
+                        message_items.setdefault(key, "")
+                        if event.get("event_type") == "content_delta":
                             piece = str(event.get("delta", ""))
                             if piece:
-                                span_deltas.append(piece)
+                                spans.append(piece)
                                 message_items[key] += piece
-                                delta_message_keys.append(key)
-                        elif event_type == "item_completed" and event.get("value") is not None:
-                            completed = str(event["value"])
-                            if completed:
-                                message_items[key] = completed
-                                completed_message_keys.add(key)
-                    joined = "".join(span_deltas)
-                    delta_content = joined
-                    if not released_text:
-                        # Engines without released_text: top-level content is used
-                        # only when it extends the span join on an uncompleted item
-                        # (a stop matched mid-token ships its pre-match tail solely
-                        # in content).
-                        content_field = delta.get("content") or ""
-                        if span_deltas and content_field.startswith(joined):
-                            extra_tail = content_field[len(joined) :]
-                            if (
-                                extra_tail
-                                and delta_message_keys
-                                and delta_message_keys[-1] not in completed_message_keys
-                            ):
-                                message_items[delta_message_keys[-1]] += extra_tail
-                                delta_content = content_field
+                                last_span = key
+                        elif (
+                            event.get("event_type") == "item_completed"
+                            and event.get("value") is not None
+                        ):
+                            completions.append((key, str(event["value"])))
+
+                    # Preserve the sampled token for logprobs before filling missing suffixes.
+                    delta_content = "".join(spans)
+                    if not released_text and last_span is not None:
+                        raw = delta.get("content") or ""
+                        if raw.startswith(delta_content):
+                            message_items[last_span] += raw[len(delta_content) :]
+                            delta_content = raw
+                    for key, completed in completions:
+                        if completed.startswith(message_items[key]):
+                            message_items[key] = completed
                     # Reasoning-item spans are the reply's think block, aggregated as
                     # Client._aggregate_structured_items does.
                     for event in state_events:
@@ -548,15 +537,7 @@ async def gather_non_streaming_batch_response(
                             and "value" in event
                         ):
                             state["reasoning"][identifier] = str(event["value"])
-                    if not state.get("saw_state_events"):
-                        state["saw_state_events"] = True
-                        # Anything accumulated before the first state event is
-                        # structural marker text (a bare think-open token ships
-                        # event-less ahead of its item_started).
-                        state["content"] = ""
-                    state["content"] = "".join(
-                        message_items[key] for key in message_order
-                    )
+                    state["saw_state_events"] = True
                 else:
                     # Event-classified streams route all content through spans;
                     # a stray event-less delta there is structural or coalesced
@@ -768,11 +749,13 @@ async def gather_non_streaming_batch_response(
                     content=candidate_state["logprobs_entries"]
                 )
 
-            choice_content = (
-                candidate_state["error_message"]
-                if candidate_state["error_message"] is not None
-                else candidate_state["content"]
-            )
+            choice_content = candidate_state["error_message"]
+            if choice_content is None:
+                choice_content = (
+                    "".join(candidate_state["message_items"].values())
+                    if candidate_state.get("saw_state_events")
+                    else candidate_state["content"]
+                )
 
             choice_index = rank_within_prompt if single_prompt else running_index
             running_index += 1
@@ -923,9 +906,6 @@ class _StreamedMessageText:
                         tail = completed[len(emitted) :]
                         self.streamed_by_item[key] = completed
                         pieces.append(tail)
-                    elif not emitted and completed:
-                        self.streamed_by_item[key] = completed
-                        pieces.append(completed)
             text = "".join(pieces)
         elif not self.saw_state_events:
             self.pending_content += delta.get("content") or ""

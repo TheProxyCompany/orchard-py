@@ -598,7 +598,9 @@ def _process_state_event_for_output(
             elif not item.get("function_name"):
                 item["function_name"] = identifier.removeprefix("tool_call:")
         elif "value" in event:
-            item["content"] = str(event["value"])
+            completed = str(event["value"])
+            if item_type != "message" or completed.startswith(item["content"]):
+                item["content"] = completed
 
 
 def _build_output_items(
@@ -942,7 +944,6 @@ async def _process_state_event_for_streaming(
                         delta=completed_content[len(previous_content) :],
                     )
                 )
-            if completed_content:
                 item.accumulated_content = completed_content
         elif item_type == "reasoning":
             if event.get("value") is not None:
