@@ -337,7 +337,9 @@ def _process_state_event_for_output(
             elif not item.function_name:
                 item.function_name = identifier.removeprefix("tool_call:")
         elif "value" in event:
-            item.content = _value_to_string(event["value"])
+            completed = _value_to_string(event["value"])
+            if item.item_type != "message" or completed.startswith(item.content):
+                item.content = completed
 
 
 def _build_output_items(
@@ -585,7 +587,26 @@ def _process_state_event_for_streaming(
                 )
             )
         elif "value" in event:
-            item.accumulated_content = _value_to_string(event["value"])
+            previous_content = item.accumulated_content
+            completed_content = _value_to_string(event["value"])
+            if (
+                item_type == "message"
+                and completed_content.startswith(previous_content)
+                and len(completed_content) > len(previous_content)
+            ):
+                missing_tail = completed_content[len(previous_content) :]
+                mapped_events.append(
+                    OutputTextDeltaEvent(
+                        sequence_number=stream_state.next_sequence_number(),
+                        item_id=item.item_id,
+                        output_index=output_index,
+                        content_index=0,
+                        delta=missing_tail,
+                    )
+                )
+                item.accumulated_content = completed_content
+            elif item_type != "message" and completed_content:
+                item.accumulated_content = completed_content
         if item_type == "reasoning":
             item.accumulated_content = item.accumulated_content.strip()
 
