@@ -74,6 +74,9 @@ def determine_pantheon_profile(config: dict) -> str:
     if model_type == "lfm2_moe":
         return "lfm2_5"
 
+    if model_type in ("deepseek_v41", "deepseek_v41_text"):
+        return "deepseek_v41"
+
     return model_type
 
 
