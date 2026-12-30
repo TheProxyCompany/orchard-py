@@ -7,7 +7,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-from orchard.ipc.utils import ResponseDeltaDict
+from orchard.ipc.utils import ResponseDeltaDict, content_only_message_events
 from orchard.server.models.reasoning import (
     DEFAULT_BOOLEAN_REASONING_EFFORT,
 )
@@ -289,9 +289,7 @@ def _update_usage_from_delta(
         )
 
     output_tokens = _coerce_int(delta.get("generation_len"))
-    if output_tokens is not None:
-        output_tokens = max(output_tokens - (reasoning_tokens or 0), 0)
-    else:
+    if output_tokens is None:
         output_tokens = _coerce_int(
             usage_dict.get("output_tokens", usage_dict.get("completion_tokens"))
         )
@@ -339,7 +337,9 @@ def _process_state_event_for_output(
             elif not item.function_name:
                 item.function_name = identifier.removeprefix("tool_call:")
         elif "value" in event:
-            item.content = _value_to_string(event["value"])
+            completed = _value_to_string(event["value"])
+            if item.item_type != "message" or completed.startswith(item.content):
+                item.content = completed
 
 
 def _build_output_items(
@@ -587,7 +587,26 @@ def _process_state_event_for_streaming(
                 )
             )
         elif "value" in event:
-            item.accumulated_content = _value_to_string(event["value"])
+            previous_content = item.accumulated_content
+            completed_content = _value_to_string(event["value"])
+            if (
+                item_type == "message"
+                and completed_content.startswith(previous_content)
+                and len(completed_content) > len(previous_content)
+            ):
+                missing_tail = completed_content[len(previous_content) :]
+                mapped_events.append(
+                    OutputTextDeltaEvent(
+                        sequence_number=stream_state.next_sequence_number(),
+                        item_id=item.item_id,
+                        output_index=output_index,
+                        content_index=0,
+                        delta=missing_tail,
+                    )
+                )
+                item.accumulated_content = completed_content
+            elif item_type != "message" and completed_content:
+                item.accumulated_content = completed_content
         if item_type == "reasoning":
             item.accumulated_content = item.accumulated_content.strip()
 
@@ -717,11 +736,20 @@ async def iter_response_events(
     error_detail: str | None = None
     finish_reason: str | None = None
     usage = ResponseUsage(input_tokens=0, output_tokens=0, total_tokens=0)
+    # `content` is the reply only for a sequence that never sends state events,
+    # which is known when the stream ends; it is collected until the first one.
+    pending_content = ""
+    saw_state_events = False
 
     async for delta in delta_iterator:
         if error := delta.get("error_message"):
             error_detail = str(error)
             break
+
+        if delta.get("state_events"):
+            saw_state_events = True
+        elif not saw_state_events and isinstance(delta.get("content"), str):
+            pending_content += delta["content"]
 
         if stream_tokens:
             for token_id in delta.get("tokens") or []:
@@ -752,6 +780,11 @@ async def iter_response_events(
 
         if delta.get("is_final_delta", False):
             break
+
+    if error_detail is None and not saw_state_events and pending_content:
+        for event in content_only_message_events(pending_content):
+            for mapped_event in _process_state_event_for_streaming(event, stream_state):
+                yield mapped_event
 
     for mapped_event in _emit_stream_fallback_item_done(stream_state):
         yield mapped_event

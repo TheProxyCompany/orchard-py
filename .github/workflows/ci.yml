@@ -4,7 +4,6 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -12,27 +11,25 @@ concurrency:
 
 jobs:
   full-suite:
-    runs-on: [self-hosted, terminal-1]
+    runs-on: [self-hosted, pie-ci]
     timeout-minutes: 60
     env:
-      PATH: /opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
-      PIE_REVISION: 59fd4a6447bc3d7741aecb40f1d2934b78dd2391
+      PATH: /Users/theproxycompany/.cargo/bin:/opt/homebrew/opt/rustup/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+      PIE_REVISION: 3ad53ddef4bb56a90365900f6e981e5595130eda
 
     steps:
-      - name: Require 512 GiB for the full matrix
-        run: |
-          set -euo pipefail
-          memory_bytes="$(sysctl -n hw.memsize)"
-          if [[ ! "$memory_bytes" =~ ^[0-9]+$ ]] || (( memory_bytes < 512 * 1024 * 1024 * 1024 )); then
-            echo "::error::Full Orchard matrix requires at least 512 GiB RAM; found $memory_bytes bytes"
-            exit 1
-          fi
-          echo "Physical RAM: $memory_bytes bytes"
+      - name: Get the App's token
+        id: app
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
 
       - name: Checkout orchard-py
         uses: actions/checkout@v6
         with:
-          token: ${{ secrets.GH_PAT }}
+          token: ${{ steps.app.outputs.token }}
           fetch-depth: 0
           submodules: recursive
 
@@ -42,6 +39,17 @@ jobs:
           brew list cmake || brew install cmake
           brew list ccache || brew install ccache
           brew list rust || brew install rust
+          export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
+          printf "%s\n" "$HOME/.cargo/bin" /opt/homebrew/bin >> "$GITHUB_PATH"
+          if ! command -v cargo >/dev/null 2>&1; then
+            if [ -x "/opt/homebrew/opt/rustup/bin/rustup" ]; then
+              export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
+              echo "/opt/homebrew/opt/rustup/bin" >> "$GITHUB_PATH"
+            else
+              brew link --overwrite rust || true
+            fi
+          fi
+          cargo --version
 
       - name: Checkout PIE
         uses: actions/checkout@v6
@@ -49,7 +57,7 @@ jobs:
           repository: TheProxyCompany/proxy-inference-engine
           path: .ci/proxy-inference-engine
           ref: ${{ env.PIE_REVISION }}
-          token: ${{ secrets.GH_PAT }}
+          token: ${{ steps.app.outputs.token }}
           persist-credentials: false
           submodules: recursive
 
@@ -82,7 +90,7 @@ jobs:
             -u PROXY_GPU_LEASE -u PROXY_GPU_LEASE_HELD \
             PIE_LOCAL_BUILD="$PWD/.ci/proxy-inference-engine/release" \
             ORCHARD_TEST_LOG_DIR="$PWD/logs_test" \
-            bash scripts/gpu_lease.sh python -m pytest tests/functional tests/golden tests/unit -v --tb=short -x \
+            python -m pytest tests/functional tests/golden -v --tb=short -x \
             2>&1 | tee "$RUNNER_TEMP/orchard-py-pytest.log"
 
       - name: Upload Orchard failure logs

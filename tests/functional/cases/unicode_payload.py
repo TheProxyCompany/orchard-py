@@ -3,6 +3,9 @@ import json
 import httpx
 import pytest
 
+from tests.functional.cases._timeout import HTTP_TIMEOUT_S
+from tests.functional.cases._token_budget import semantic_token_limit
+
 pytestmark = pytest.mark.asyncio
 
 async def test_unicode_payload_round_trip(
@@ -25,14 +28,14 @@ async def test_unicode_payload_round_trip(
         ],
         "temperature": 0.0,
         "reasoning": False,
-        "max_completion_tokens": 10,
+        "max_completion_tokens": semantic_token_limit(text_model_id, 10),
         "stream": True,
     }
 
     chunks = []
     finish_reason = None
 
-    async with httpx.AsyncClient(timeout=120.0) as client:
+    async with httpx.AsyncClient(timeout=HTTP_TIMEOUT_S) as client:
         async with client.stream(
             "POST",
             f"{live_server}/v1/chat/completions",

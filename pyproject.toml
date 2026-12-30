@@ -10,7 +10,8 @@ dependencies = [
     "pillow",
     "huggingface-hub",
     "fastapi[standard]",
-    "pydantic-settings",
+    # fastapi 0.165.1 calls opentelemetry._logs.get_logger positionally, which 1.46.0 made keyword-only.
+    "opentelemetry-api<1.46",
     "jinja2",
     "sse_starlette",
     "filelock",
@@ -61,23 +62,6 @@ extend-select = [
 "orchard/clients/client.py" = ["SLF001"]
 # Tests exercise private seams deliberately.
 "tests/**" = ["SLF001"]
-
-[tool.mypy]
-python_version = "3.11"
-warn_return_any = true
-warn_unused_configs = true
-disallow_untyped_defs = true
-disallow_incomplete_defs = true
-
-[tool.black]
-line-length = 100
-target-version = [
-    "py311",
-]
-
-[tool.isort]
-profile = "black"
-line_length = 100
 
 [tool.pytest.ini_options]
 pythonpath = [

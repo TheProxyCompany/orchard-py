@@ -5,18 +5,22 @@ from __future__ import annotations
 import importlib.util
 import json
 import logging
+import os
 import re
 import shutil
 import sys
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from huggingface_hub import snapshot_download
+from huggingface_hub.constants import HF_HUB_CACHE
 from huggingface_hub.errors import LocalEntryNotFoundError
 
 logger = logging.getLogger(__name__)
+
+MODEL_ALIASES = {"caramel-2": "naklecha/caramel-2"}
 
 __all__ = [
     "ModelResolutionError",
@@ -53,13 +57,37 @@ class ModelResolver:
     """Resolves model identifiers to local filesystem paths.
 
     Resolution order:
-    1. Local filesystem path (absolute or relative) -> use directly
+    1. Local filesystem path (within allowed local model roots) -> use directly
     2. Treat as HF repo ID -> resolve via HuggingFace
     """
 
-    def __init__(self):
+    def __init__(
+        self,
+        allowed_roots: Sequence[str | os.PathLike[str]] | None = None,
+    ) -> None:
         # Cache of resolved models to avoid repeated HF lookups
         self._resolved_cache: dict[str, ResolvedModel] = {}
+        self._allowed_roots: list[str] = []
+        if allowed_roots:
+            for root in allowed_roots:
+                self.allow_local_root(root)
+
+    def allow_local_root(self, root: str | os.PathLike[str]) -> None:
+        """Register an additional directory or file path allowed for local resolution."""
+        raw = os.fspath(root).strip()
+        if not raw or "\x00" in raw:
+            return
+        real = os.path.realpath(os.path.expanduser(raw))
+        if real != os.sep and real not in self._allowed_roots:
+            self._allowed_roots.append(real)
+
+    def allow_local_path(self, identifier: str | os.PathLike[str]) -> None:
+        """Allow resolving an explicit local model path supplied by a trusted caller."""
+        raw = os.fspath(identifier).strip()
+        if not raw or "\x00" in raw:
+            return
+        if isinstance(identifier, os.PathLike) or self._is_explicit_local_path(raw):
+            self.allow_local_root(raw)
 
     def resolve(self, requested_id: str) -> ResolvedModel:
         """Resolve a model identifier to a local filesystem path.
@@ -84,43 +112,105 @@ class ModelResolver:
         if cache_key in self._resolved_cache:
             return self._resolved_cache[cache_key]
 
-        # 1. Direct filesystem path (absolute or relative)
+        # 1. Direct filesystem path (absolute or relative, within allowed roots)
         resolved = self._try_local_path(identifier)
         if resolved is not None:
             self._resolved_cache[cache_key] = resolved
             return resolved
 
         # 2. Treat as HF repo ID
-        resolved = self._resolve_huggingface(identifier)
+        resolved = self._resolve_huggingface(MODEL_ALIASES.get(identifier, identifier))
         self._resolved_cache[cache_key] = resolved
         return resolved
 
+    def _iter_allowed_roots(self) -> Iterator[str]:
+        """Yield canonicalized root paths where local models may reside."""
+        seen: set[str] = set()
+
+        candidates: list[str] = list(self._allowed_roots)
+        if env_dirs := os.getenv("ORCHARD_MODEL_DIRS"):
+            candidates.extend(
+                entry.strip()
+                for entry in env_dirs.split(os.pathsep)
+                if entry.strip()
+            )
+
+        try:
+            candidates.append(os.getcwd())
+        except OSError:
+            pass
+
+        if cache_root := os.getenv("ORCHARD_CACHE_ROOT"):
+            candidates.append(cache_root)
+
+        candidates.append(os.fspath(Path.home() / ".orchard"))
+
+        if hf_hub_cache := (
+            os.getenv("HF_HUB_CACHE") or os.getenv("HUGGINGFACE_HUB_CACHE")
+        ):
+            candidates.append(hf_hub_cache)
+        elif hf_home := os.getenv("HF_HOME"):
+            candidates.append(os.path.join(hf_home, "hub"))
+        else:
+            candidates.append(HF_HUB_CACHE)
+
+        for candidate in candidates:
+            if not candidate or "\x00" in candidate:
+                continue
+            real = os.path.realpath(os.path.expanduser(candidate))
+            if real == os.sep or real in seen:
+                continue
+            seen.add(real)
+            yield real
+
+    @staticmethod
+    def _is_explicit_local_path(identifier: str) -> bool:
+        """Return True when identifier uses explicit filesystem path syntax."""
+        if (
+            identifier in {".", ".."}
+            or identifier.startswith(("/", "./", "../", "~"))
+            or "\\" in identifier
+            or os.path.isabs(identifier)
+        ):
+            return True
+        if identifier.count("/") >= 2:
+            return True
+        return ".." in identifier.split("/")
+
+    def _resolve_safe_local_path(self, identifier: str) -> Path | None:
+        """Normalize and verify that a candidate local path stays within allowed roots."""
+        if "\x00" in identifier:
+            raise ModelResolutionError("Model identifier cannot contain null bytes.")
+
+        normalized = os.path.realpath(os.path.expanduser(identifier))
+        for root in self._iter_allowed_roots():
+            if normalized == root:
+                return Path(root)
+            root_prefix = root if root.endswith(os.sep) else root + os.sep
+            if normalized.startswith(root_prefix):
+                return Path(normalized)
+
+        if self._is_explicit_local_path(identifier):
+            raise ModelResolutionError(
+                f"Local model path '{identifier}' is outside allowed model directories."
+            )
+        return None
+
     def _try_local_path(self, identifier: str) -> ResolvedModel | None:
         """Try to resolve identifier as a local filesystem path."""
-        path = Path(identifier)
-
-        # Check absolute path
-        if path.is_absolute():
-            if path.exists() and path.is_dir():
-                if (path / "config.json").exists() or (
-                    path / "model_index.json"
-                ).exists():
-                    return self._build_resolved_model(path, source="local")
-                return self._build_local_source_model(path)
-            if path.exists() and path.is_file():
-                return self._build_local_source_model(path)
+        safe_path = self._resolve_safe_local_path(identifier)
+        if safe_path is None or not safe_path.exists():
             return None
 
-        # Check relative path (relative to CWD)
-        if path.exists():
-            resolved_path = path.resolve()
-            if resolved_path.is_dir() and (
-                (resolved_path / "config.json").exists()
-                or (resolved_path / "model_index.json").exists()
-            ):
-                return self._build_resolved_model(resolved_path, source="local")
-            if resolved_path.is_dir() or resolved_path.is_file():
-                return self._build_local_source_model(resolved_path)
+        if safe_path.is_dir():
+            if (safe_path / "config.json").exists() or (
+                safe_path / "model_index.json"
+            ).exists():
+                return self._build_resolved_model(safe_path, source="local")
+            return self._build_local_source_model(safe_path)
+
+        if safe_path.is_file():
+            return self._build_local_source_model(safe_path)
 
         return None
 
@@ -224,43 +314,102 @@ class ModelResolver:
 
     @staticmethod
     def _ensure_hf_weights_complete(model_dir: Path) -> None:
-        index_files = sorted(model_dir.rglob("*.safetensors.index.json"))
-        if index_files:
-            for index_file in index_files:
-                with index_file.open("r", encoding="utf-8") as f:
-                    index_payload = json.load(f)
-                weight_map = index_payload.get("weight_map", {})
-                shard_names = sorted(set(weight_map.values()))
-                if not shard_names:
-                    raise IncompleteSnapshotError(
-                        f"Cached HuggingFace snapshot '{model_dir}' has no declared weight shards."
-                    )
-                missing_shards = [
-                    shard_name
-                    for shard_name in shard_names
-                    if not ModelResolver._is_materialized_weight_file(
-                        index_file.parent / shard_name
-                    )
-                ]
-                if missing_shards:
-                    raise IncompleteSnapshotError(
-                        f"Cached HuggingFace snapshot '{model_dir}' is missing weight shard(s): "
-                        + ", ".join(
-                            str(index_file.parent / shard) for shard in missing_shards
+        if (model_dir / "config.json").is_file():
+            try:
+                config = ModelResolver._load_config(model_dir)
+            except (ValueError, OSError) as exc:
+                raise IncompleteSnapshotError("Unreadable snapshot config.json") from exc
+            if ModelResolver._normalize_config(config).get("model_type") == "caramel2":
+                for component in ("model.safetensors", "vocoder.safetensors", "voices.safetensors", "tokenizer.json"):
+                    if not ModelResolver._is_materialized_weight_file(model_dir / component):
+                        raise IncompleteSnapshotError(f"Caramel checkpoint is missing {component}.")
+                return
+        model_index_path = model_dir / "model_index.json"
+        if model_index_path.is_file():
+            try:
+                model_index = json.loads(model_index_path.read_text(encoding="utf-8"))
+            except Exception as exc:
+                raise IncompleteSnapshotError(
+                    f"Cached HuggingFace snapshot '{model_dir}' has an unreadable model_index.json."
+                ) from exc
+            if isinstance(model_index, dict):
+                for key, value in model_index.items():
+                    if key.startswith("_") or not isinstance(value, list) or len(value) < 2 or any(v is None for v in value):
+                        continue
+                    comp_dir = model_dir / key
+                    if not comp_dir.is_dir():
+                        raise IncompleteSnapshotError(
+                            f"Cached HuggingFace snapshot '{model_dir}' is missing pipeline component directory '{key}'."
                         )
+                    is_non_weight = (
+                        key == "scheduler"
+                        or key.startswith("tokenizer")
+                        or "processor" in key
+                        or "feature_extractor" in key
                     )
-            return
+                    if key == "scheduler":
+                        cfg_candidates = [comp_dir / "scheduler_config.json", comp_dir / "config.json"]
+                    elif key.startswith("tokenizer"):
+                        cfg_candidates = [comp_dir / "tokenizer_config.json", comp_dir / "config.json"]
+                    elif "processor" in key or "feature_extractor" in key:
+                        cfg_candidates = [
+                            comp_dir / "preprocessor_config.json",
+                            comp_dir / "tokenizer_config.json",
+                            comp_dir / "config.json",
+                        ]
+                    else:
+                        cfg_candidates = [comp_dir / "config.json"]
+                    if not any(ModelResolver._is_materialized_weight_file(p) for p in cfg_candidates):
+                        raise IncompleteSnapshotError(
+                            f"Cached HuggingFace snapshot '{model_dir}' is missing component config '{cfg_candidates[0]}'."
+                        )
+                    if not is_non_weight and not any(comp_dir.rglob("*.safetensors")):
+                        raise IncompleteSnapshotError(
+                            f"Cached HuggingFace snapshot '{model_dir}' component '{key}' has no safetensors weights."
+                        )
+
+        index_files = sorted(model_dir.rglob("*.safetensors.index.json"))
+        for index_file in index_files:
+            with index_file.open("r", encoding="utf-8") as f:
+                index_payload = json.load(f)
+            weight_map = index_payload.get("weight_map", {})
+            shard_names = sorted(set(weight_map.values()))
+            if not shard_names:
+                raise IncompleteSnapshotError(
+                    f"Cached HuggingFace snapshot '{model_dir}' has no declared weight shards."
+                )
+            missing_shards = [
+                shard_name
+                for shard_name in shard_names
+                if not ModelResolver._is_materialized_weight_file(
+                    index_file.parent / shard_name
+                )
+            ]
+            if missing_shards:
+                raise IncompleteSnapshotError(
+                    f"Cached HuggingFace snapshot '{model_dir}' is missing weight shard(s): "
+                    + ", ".join(
+                        str(index_file.parent / shard) for shard in missing_shards
+                    )
+                )
 
         single_file = model_dir / "model.safetensors"
-        if single_file.exists() or single_file.is_symlink():
-            if not ModelResolver._is_materialized_weight_file(single_file):
-                raise IncompleteSnapshotError(
-                    f"Cached HuggingFace snapshot '{model_dir}' has an incomplete model.safetensors."
-                )
-            return
+        if (
+            single_file.exists() or single_file.is_symlink()
+        ) and not ModelResolver._is_materialized_weight_file(single_file):
+            raise IncompleteSnapshotError(
+                f"Cached HuggingFace snapshot '{model_dir}' has an incomplete model.safetensors."
+            )
 
         safetensors = sorted(model_dir.rglob("*.safetensors"))
         if safetensors:
+            for path in safetensors:
+                if re.search(r"-\d+-of-\d+\.safetensors$", path.name) and not any(
+                    path.parent.glob("*.safetensors.index.json")
+                ):
+                    raise IncompleteSnapshotError(
+                        f"Cached HuggingFace snapshot '{model_dir}' has sharded safetensors '{path.name}' without a .safetensors.index.json manifest."
+                    )
             incomplete = [
                 path
                 for path in safetensors
@@ -342,6 +491,8 @@ class ModelResolver:
     @staticmethod
     def _normalize_config(config: dict) -> dict:
         """Normalize known non-HF model config shapes into Orchard model types."""
+        if "model_type" not in config and config.get("model") == "caramel-2":
+            return {**config, "model_type": "caramel2"}
         if ModelResolver._is_parakeet_tdt_config(config):
             config = dict(config)
             config["model_type"] = "parakeet_tdt"
@@ -466,7 +617,7 @@ class ModelResolver:
                 return
         except LocalEntryNotFoundError:
             pass
-        except Exception as e:
+        except (OSError, ValueError) as e:
             logger.warning(f"Failed to read cached tokenizer from {repo_id}: {e}")
 
         try:
@@ -482,7 +633,7 @@ class ModelResolver:
 
             logger.info(f"Tokenizer files copied from {repo_id} to {target_dir.name}")
 
-        except Exception as e:
+        except (OSError, ValueError, RuntimeError) as e:
             logger.warning(f"Failed to fetch tokenizer from {repo_id}: {e}")
 
     @staticmethod
@@ -539,7 +690,7 @@ class ModelResolver:
                 if str(model_dir) in sys.path:
                     sys.path.remove(str(model_dir))
 
-        except Exception as e:
+        except (ImportError, OSError, SyntaxError, TypeError, ValueError) as e:
             logger.warning(f"Failed to load Python config from {config_py}: {e}")
             return None
 

@@ -60,7 +60,12 @@ def determine_pantheon_profile(config: dict) -> str:
     if model_type in ("qwen3_5", "qwen3_5_text", "qwen3_5_moe"):
         return "qwen3_5"
 
-    if model_type in ("gemma4", "gemma4_text"):
+    if model_type in (
+        "gemma4",
+        "gemma4_text",
+        "embedding_gemma2",
+        "embedding_gemma2_text",
+    ):
         return "gemma4"
 
     if model_type in ("gemma4u", "gemma4_unified", "gemma4_unified_text"):
@@ -320,15 +325,6 @@ class ChatFormatter:
                 ):
                     placeholders.append(placeholder)
         return placeholders
-
-    def get_capability_placeholder(self) -> str | None:
-        """Return the first non-image capability placeholder used for layout."""
-        image_placeholder = self.image_placeholder
-        audio_placeholder = self.get_audio_placeholder()
-        for placeholder in self.capability_placeholders():
-            if placeholder not in {image_placeholder, audio_placeholder}:
-                return placeholder
-        return None
 
     def strip_template_placeholders(self, prompt: str) -> str:
         """Remove synthetic multimodal placeholders from rendered prompt text."""

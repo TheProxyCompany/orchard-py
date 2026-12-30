@@ -8,6 +8,7 @@ from fastapi.responses import JSONResponse
 
 from orchard.engine.inference_engine import InferenceEngine
 from orchard.server.exceptions import InferenceError
+from orchard.server.routes.audio import audio_router
 from orchard.server.routes.chat import chat_router
 from orchard.server.routes.completions import completions_router
 from orchard.server.routes.embeddings import embeddings_router
@@ -60,6 +61,7 @@ def create_app(
         return {"status": "ok"}
 
     logger.info("Including routers...")
+    app.include_router(audio_router, prefix="/v1", tags=["Audio"])
     app.include_router(completions_router, prefix="/v1", tags=["Completions"])
     app.include_router(chat_router, prefix="/v1", tags=["Chat"])
     app.include_router(embeddings_router, prefix="/v1", tags=["Embeddings"])

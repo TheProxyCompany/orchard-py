@@ -1,9 +1,10 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class EmbeddingRequest(BaseModel):
     input: str | list[str] | list[int] | list[list[int]]
     model: str
+    dimensions: int | None = Field(default=None, gt=0)
     encoding_format: str = "float"
 
 
