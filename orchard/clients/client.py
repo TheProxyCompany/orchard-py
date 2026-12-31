@@ -376,6 +376,7 @@ class Client:
         stream_processor = self._async_process_stream(
             response_queue,
             expected_finals,
+            bounded_wait=expected_finals > 1,
             on_cancel=lambda: self._cancel_request_for_cleanup(request_id),
         )
         try:
@@ -566,14 +567,15 @@ class Client:
         response_queue: asyncio.Queue[ResponseDeltaDict],
         expected_final_prompt_count: int = 1,
         on_cancel: Callable[[], Awaitable[None]] | None = None,
+        *,
+        bounded_wait: bool = False,
     ) -> AsyncIterator[ClientDelta]:
         """The core async stream processor."""
         completed_prompt_indexes: set[int] = set()
         completed = False
         try:
             while True:
-                # Single-shot image and audio requests can be silent until completion.
-                if expected_final_prompt_count > 1:
+                if bounded_wait:
                     delta = await self._ipc_state.next_delta(response_queue)
                 else:
                     delta = await response_queue.get()
