@@ -572,7 +572,11 @@ class Client:
         completed = False
         try:
             while True:
-                delta = await self._ipc_state.next_delta(response_queue)
+                # Single-shot image and audio requests can be silent until completion.
+                if expected_final_prompt_count > 1:
+                    delta = await self._ipc_state.next_delta(response_queue)
+                else:
+                    delta = await response_queue.get()
 
                 sanitized_delta = dict(delta)
                 # Clear SHM-related fields before yielding
@@ -586,18 +590,22 @@ class Client:
                 try:
                     client_delta = ClientDelta.model_validate(sanitized_delta)
                     if client_delta.is_final:
-                        if expected_final_prompt_count <= 1:
+                        index = client_delta.prompt_index
+                        if expected_final_prompt_count <= 1 or (
+                            index is None
+                            and (
+                                client_delta.error_message
+                                or (client_delta.finish_reason or "").lower() == "error"
+                            )
+                        ):
                             completed = True
                         else:
-                            index = client_delta.prompt_index
                             if (
                                 index is None
                                 or not 0 <= index < expected_final_prompt_count
                             ):
                                 raise RuntimeError(
-                                    client_delta.error_message
-                                    or delta.get("error")
-                                    or "Batch final has no valid prompt index."
+                                    "Batch final has no valid prompt index."
                                 )
                             completed_prompt_indexes.add(index)
                             completed = (
