@@ -288,32 +288,45 @@ class ResponseRequest(BaseModel):
     def get_message_items(self) -> list[InputMessageItem]:
         """Convert input items into a uniform list of message items.
 
-        InputFunctionCall → assistant message with tool_calls.
-        InputFunctionCallOutput → tool message with call_id.
+        Consecutive InputFunctionCall items (parallel tool calls from one
+        assistant turn) are grouped into a single assistant message carrying
+        every tool call. InputFunctionCallOutput → tool message with call_id.
         InputReasoning → skipped (not representable as text).
         """
         if isinstance(self.input, str):
             return [InputMessageItem(role="user", content=self.input)]
         messages: list[InputMessageItem] = []
+        pending_calls: list[ToolCall] = []
+
+        def flush_pending_calls() -> None:
+            if not pending_calls:
+                return
+            messages.append(
+                InputMessageItem(
+                    role="assistant",
+                    content="",
+                    tool_calls=list(pending_calls),
+                )
+            )
+            pending_calls.clear()
+
         for item in self.input:
-            if isinstance(item, InputMessageItem):
-                messages.append(item)
-            elif isinstance(item, InputFunctionCall):
-                messages.append(
-                    InputMessageItem(
-                        role="assistant",
-                        content="",
-                        tool_calls=[
-                            ToolCall(
-                                id=item.call_id,
-                                function=ToolCallFunction(
-                                    name=item.name,
-                                    arguments=item.arguments,
-                                ),
-                            )
-                        ],
+            if isinstance(item, InputFunctionCall):
+                pending_calls.append(
+                    ToolCall(
+                        id=item.call_id,
+                        function=ToolCallFunction(
+                            name=item.name,
+                            arguments=item.arguments,
+                        ),
                     )
                 )
+                continue
+            if isinstance(item, InputReasoning):
+                continue
+            flush_pending_calls()
+            if isinstance(item, InputMessageItem):
+                messages.append(item)
             elif isinstance(item, InputFunctionCallOutput):
                 messages.append(
                     InputMessageItem(
@@ -322,4 +335,5 @@ class ResponseRequest(BaseModel):
                         tool_call_id=item.call_id,
                     )
                 )
+        flush_pending_calls()
         return messages

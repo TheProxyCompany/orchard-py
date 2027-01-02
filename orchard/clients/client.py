@@ -368,10 +368,15 @@ class Client:
         self._ipc_state.active_request_queues.pop(request_id, None)
 
     async def _stream_deltas(
-        self, request_id: int, response_queue: asyncio.Queue[ResponseDeltaDict]
+        self,
+        request_id: int,
+        response_queue: asyncio.Queue[ResponseDeltaDict],
+        expected_finals: int = 1,
     ) -> AsyncIterator[ClientDelta]:
         stream_processor = self._async_process_stream(
             response_queue,
+            expected_finals,
+            bounded_wait=expected_finals > 1,
             on_cancel=lambda: self._cancel_request_for_cleanup(request_id),
         )
         try:
@@ -562,13 +567,18 @@ class Client:
         response_queue: asyncio.Queue[ResponseDeltaDict],
         expected_final_prompt_count: int = 1,
         on_cancel: Callable[[], Awaitable[None]] | None = None,
+        *,
+        bounded_wait: bool = False,
     ) -> AsyncIterator[ClientDelta]:
         """The core async stream processor."""
         completed_prompt_indexes: set[int] = set()
         completed = False
         try:
             while True:
-                delta = await response_queue.get()
+                if bounded_wait:
+                    delta = await self._ipc_state.next_delta(response_queue)
+                else:
+                    delta = await response_queue.get()
 
                 sanitized_delta = dict(delta)
                 # Clear SHM-related fields before yielding
@@ -579,31 +589,38 @@ class Client:
                 ):
                     sanitized_delta.pop(key, None)
 
-                client_delta = ClientDelta.model_validate(sanitized_delta)
-                should_stop = False
-                if client_delta.is_final:
-                    if (
-                        expected_final_prompt_count <= 1
-                        or client_delta.prompt_index is None
-                    ):
-                        should_stop = True
-                    else:
-                        completed_prompt_indexes.add(client_delta.prompt_index)
-                        should_stop = (
-                            len(completed_prompt_indexes) >= expected_final_prompt_count
-                        )
-
-                if should_stop:
-                    completed = True
-
                 try:
+                    client_delta = ClientDelta.model_validate(sanitized_delta)
+                    if client_delta.is_final:
+                        index = client_delta.prompt_index
+                        if expected_final_prompt_count <= 1 or (
+                            index is None
+                            and (
+                                client_delta.error_message
+                                or (client_delta.finish_reason or "").lower() == "error"
+                            )
+                        ):
+                            completed = True
+                        else:
+                            if (
+                                index is None
+                                or not 0 <= index < expected_final_prompt_count
+                            ):
+                                raise RuntimeError(
+                                    "Batch final has no valid prompt index."
+                                )
+                            completed_prompt_indexes.add(index)
+                            completed = (
+                                len(completed_prompt_indexes)
+                                == expected_final_prompt_count
+                            )
                     yield client_delta
                 finally:
                     release_delta_resources(
                         delta
                     )  # Release resources after consumer is done
 
-                if should_stop:
+                if completed:
                     break
         finally:
             if not completed and on_cancel:
@@ -999,7 +1016,9 @@ class Client:
 
             if stream:
                 stream_managed_cleanup = True
-                return self._stream_deltas(request_id, response_queue)
+                return self._stream_deltas(
+                    request_id, response_queue, batch_size if is_batched else 1
+                )
             else:
                 deltas = [
                     delta
@@ -1323,7 +1342,9 @@ class Client:
                             delta = future.result(timeout=deadline - now)
                             break
                         except TimeoutError:
-                            continue
+                            if future.done():
+                                delta = future.result()
+                                break
                 except StopAsyncIteration:
                     break
                 yield delta
