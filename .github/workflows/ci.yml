@@ -17,6 +17,7 @@ jobs:
     env:
       PATH: /Users/theproxycompany/.cargo/bin:/opt/homebrew/opt/rustup/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
       PIE_REVISION: 56a55b5f0e30626640de54955a21bcf755da9e8a
+      GOLDEN_ADD_VARIANT: "1"
 
     steps:
       - name: Get the App's token
@@ -104,3 +105,11 @@ jobs:
             logs_test/
             ${{ runner.temp }}/orchard-py-pytest.log
           retention-days: 7
+
+      - name: Upload recorded golden variants
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: golden-capture-py-${{ github.run_id }}
+          path: tests/golden/data/
+          retention-days: 3
