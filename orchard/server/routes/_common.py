@@ -1,7 +1,8 @@
 import asyncio
 import logging
-from collections.abc import Callable, Coroutine
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, Callable, Coroutine
+from contextlib import aclosing, asynccontextmanager
+from dataclasses import dataclass
 from typing import Any
 
 from fastapi import HTTPException, Request, status
@@ -19,6 +20,7 @@ from orchard.app.model_registry import (
     ModelResolutionError,
 )
 from orchard.ipc.utils import ResponseDeltaDict, release_delta_resources
+from orchard.server.exceptions import InferenceError
 
 logger = logging.getLogger(__name__)
 
@@ -92,6 +94,22 @@ class _ModelNotReadyError(Exception):
         self.response = response
 
 
+@dataclass
+class StreamSession:
+    queue: asyncio.Queue[ResponseDeltaDict]
+    cancel_on_exit: bool
+    submission_error: str | None = None
+
+    async def submit(self, ipc_state: IPCState, payload: bytes) -> None:
+        # Cancellation can arrive after NNG took the bytes but before we resume.
+        self.cancel_on_exit = True
+        try:
+            await ipc_state.send_request(payload)
+        except EngineDisconnectedError:
+            self.cancel_on_exit = False
+            raise
+
+
 @asynccontextmanager
 async def managed_stream_session(
     ipc_state: IPCState,
@@ -99,39 +117,41 @@ async def managed_stream_session(
     queue: asyncio.Queue[ResponseDeltaDict],
     *,
     cancel_on_exit: bool = False,
-    completed: Callable[[], bool] | None = None,
 ):
-    """Context manager for streaming session lifecycle.
-
-    Registers the queue for the request, and ensures cleanup of any
-    leftover deltas (including memoryview release) on exit.
-    """
-    loop = asyncio.get_running_loop()
+    session = StreamSession(queue, cancel_on_exit)
     ipc_state.active_request_queues[request_id] = QueueRegistration(
-        loop=loop, queue=queue
+        loop=asyncio.get_running_loop(), queue=queue
     )
     try:
-        yield queue
+        yield session
     finally:
         try:
-            if cancel_on_exit and not (completed and completed()):
-                try:
-                    await ipc_state.cancel_request(request_id)
-                except Exception:
-                    logger.debug(
-                        "Failed to cancel interrupted PIE request %d.",
-                        request_id,
-                        exc_info=True,
-                    )
+            if session.cancel_on_exit:
+                await ipc_state.cancel_request_for_cleanup(request_id)
         finally:
             ipc_state.active_request_queues.pop(request_id, None)
-            try:
-                while True:
-                    leftover = queue.get_nowait()
-                    release_delta_resources(leftover)
-                    queue.task_done()
-            except asyncio.QueueEmpty:
-                pass
+            while not queue.empty():
+                release_delta_resources(queue.get_nowait())
+                queue.task_done()
+
+
+async def stream_request(
+    ipc_state: IPCState,
+    request_id: int,
+    request_bytes: bytes,
+    events: Callable[[StreamSession], AsyncGenerator[dict[str, str], None]],
+) -> AsyncGenerator[dict[str, str], None]:
+    async with managed_stream_session(
+        ipc_state, request_id, asyncio.Queue()
+    ) as session:
+        try:
+            await session.submit(ipc_state, request_bytes)
+        except (RuntimeError, TimeoutError, InferenceError) as exc:
+            logger.error("Failed to submit streaming request %d: %s", request_id, exc)
+            session.submission_error = str(exc) or "Submission timed out"
+        async with aclosing(events(session)) as stream:
+            async for event in stream:
+                yield event
 
 
 async def run_non_streaming_request[T](
@@ -141,13 +161,11 @@ async def run_non_streaming_request[T](
     request_bytes: bytes,
     gather: Callable[[asyncio.Queue[ResponseDeltaDict]], Coroutine[Any, Any, T]],
 ) -> T:
-    """Submit a non-streaming request and gather its reply, cancelling on HTTP disconnect."""
-    queue = asyncio.Queue[ResponseDeltaDict]()
-    completed = False
-
     async def _run() -> T:
-        await ipc_state.send_request(request_bytes)
-        return await gather(queue)
+        await session.submit(ipc_state, request_bytes)
+        result = await gather(session.queue)
+        session.cancel_on_exit = False
+        return result
 
     async def _watch_disconnect() -> bool:
         try:
@@ -165,23 +183,17 @@ async def run_non_streaming_request[T](
         return True
 
     async with managed_stream_session(
-        ipc_state, request_id, queue, cancel_on_exit=True, completed=lambda: completed
-    ):
+        ipc_state, request_id, asyncio.Queue()
+    ) as session:
         work = asyncio.create_task(_run())
         watcher = asyncio.create_task(_watch_disconnect())
         try:
             done, _ = await asyncio.wait(
                 (work, watcher), return_when=asyncio.FIRST_COMPLETED
             )
-            if work in done:
-                result = work.result()
-                completed = True
-                return result
-            if watcher.result():
+            if work not in done and watcher.result():
                 raise HTTPException(status_code=499, detail="Client disconnected.")
-            result = await work
-            completed = True
-            return result
+            return await work
         finally:
             for task in (work, watcher):
                 if not task.done():
