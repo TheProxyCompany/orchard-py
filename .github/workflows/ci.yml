@@ -16,7 +16,7 @@ jobs:
     timeout-minutes: 60
     env:
       PATH: /Users/theproxycompany/.cargo/bin:/opt/homebrew/opt/rustup/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
-      PIE_REVISION: d2c2a64bc2bfe92c8145bec6db37c7f779686d66
+      PIE_REVISION: e9908f9ba33802e57677e0b3e93722f3d4ed9616
 
     steps:
       - name: Get the App's token
