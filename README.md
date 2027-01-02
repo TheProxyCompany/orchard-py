@@ -456,11 +456,12 @@ For full engine/client verification inside the Proxy Company hyper-repo, run:
 - [orchard-rs](https://github.com/TheProxyCompany/orchard-rs) for Rust apps that embed Orchard
 - [orchard-swift](https://github.com/TheProxyCompany/orchard-swift) for Swift telemetry
 - [Pantheon](https://github.com/TheProxyCompany/Pantheon)
-- [Proxy Inference Engine](https://github.com/TheProxyCompany/proxy-inference-engine)
 
 ## License
 
-Apache-2.0
+The Python client (`orchard-py`) is licensed under Apache-2.0. See [LICENSE](LICENSE).
+
+The Proxy Inference Engine is distributed as a prebuilt binary whose source is not public.
 
 ## Native streaming voice and diarization
 

@@ -11,11 +11,12 @@ concurrency:
 
 jobs:
   full-suite:
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, pie-ci]
     timeout-minutes: 60
     env:
       PATH: /Users/theproxycompany/.cargo/bin:/opt/homebrew/opt/rustup/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
-      PIE_REVISION: d4fc77db64c119889d5045c4d14fe30b73e96318
+      PIE_REVISION: 8ea581412e08bc9b34e83df932a13aa3f119c32d
 
     steps:
       - name: Get the App's token
