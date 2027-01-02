@@ -259,7 +259,9 @@ class Client(ClientTransport, PromptPayloads):
 
             if stream:
                 stream_managed_cleanup = True
-                return self._stream_deltas(request_id, response_queue)
+                return self._stream_deltas(
+                    request_id, response_queue, batch_size if is_batched else 1
+                )
             else:
                 deltas = [
                     delta
